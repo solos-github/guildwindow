@@ -9,6 +9,8 @@
 #include <string>
 #include <vector>
 
+#include <d3d9.h>
+
 #include <GWCA/Constants/Constants.h>
 #include <GWCA/Context/GuildContext.h>
 #include <GWCA/Managers/GameThreadMgr.h>
@@ -103,6 +105,82 @@ namespace {
         std::snprintf(header, sizeof(header), "root=%u lines=%zu\n", root_id, static_cast<size_t>(std::ranges::count(result, '\n')));
         frame_dump = header + result;
         frame_dump_ready = true;
+    }
+
+    struct TextureInfo {
+        const void* pointer;
+        uint32_t width;
+        uint32_t height;
+        uint32_t format;
+        uint32_t usage;
+        uint32_t pool;
+        uint32_t hits;
+    };
+
+    constexpr size_t set_texture_slot = 65;
+    using SetTextureFn = HRESULT(__stdcall*)(IDirect3DDevice9*, DWORD, IDirect3DBaseTexture9*);
+    SetTextureFn original_set_texture = nullptr;
+    void** patched_slot = nullptr;
+    bool texture_logging = false;
+    std::vector<TextureInfo> logged_textures;
+    IDirect3DDevice9* current_device = nullptr;
+
+    HRESULT __stdcall HookedSetTexture(IDirect3DDevice9* device, const DWORD stage, IDirect3DBaseTexture9* texture)
+    {
+        if (texture && stage == 0 && texture->GetType() == D3DRTYPE_TEXTURE) {
+            D3DSURFACE_DESC desc{};
+            if (SUCCEEDED(static_cast<IDirect3DTexture9*>(texture)->GetLevelDesc(0, &desc)) && desc.Width >= 64 && desc.Height >= 64) {
+                const auto found = std::ranges::find_if(logged_textures, [texture](const TextureInfo& info) { return info.pointer == texture; });
+                if (found != logged_textures.end()) {
+                    ++found->hits;
+                }
+                else if (logged_textures.size() < 4000) {
+                    logged_textures.push_back({texture, desc.Width, desc.Height, static_cast<uint32_t>(desc.Format), desc.Usage, static_cast<uint32_t>(desc.Pool), 1});
+                }
+            }
+        }
+        return original_set_texture(device, stage, texture);
+    }
+
+    void InstallTextureHook(IDirect3DDevice9* device)
+    {
+        if (patched_slot || !device) {
+            return;
+        }
+        const auto vtable = *reinterpret_cast<void***>(device);
+        const auto slot = &vtable[set_texture_slot];
+        DWORD old_protect = 0;
+        if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old_protect)) {
+            return;
+        }
+        original_set_texture = reinterpret_cast<SetTextureFn>(*slot);
+        *slot = reinterpret_cast<void*>(&HookedSetTexture);
+        VirtualProtect(slot, sizeof(void*), old_protect, &old_protect);
+        patched_slot = slot;
+    }
+
+    void RemoveTextureHook()
+    {
+        if (!patched_slot) {
+            return;
+        }
+        DWORD old_protect = 0;
+        if (VirtualProtect(patched_slot, sizeof(void*), PAGE_READWRITE, &old_protect)) {
+            *patched_slot = reinterpret_cast<void*>(original_set_texture);
+            VirtualProtect(patched_slot, sizeof(void*), old_protect, &old_protect);
+        }
+        patched_slot = nullptr;
+    }
+
+    std::string FormatTextureLog()
+    {
+        std::string text;
+        for (const auto& info : logged_textures) {
+            char line[160];
+            std::snprintf(line, sizeof(line), "%p %ux%u fmt=%u usage=0x%X pool=%u hits=%u\n", info.pointer, info.width, info.height, info.format, info.usage, info.pool, info.hits);
+            text += line;
+        }
+        return text;
     }
     int sort_mode = static_cast<int>(SortMode::ByRank);
     char search_buffer[64] = {};
@@ -637,6 +715,20 @@ namespace {
             if (frame_dump_ready.exchange(false)) {
                 ImGui::SetClipboardText(frame_dump.c_str());
             }
+            if (ImGui::Checkbox("Texturen protokollieren", &texture_logging)) {
+                logged_textures.clear();
+                if (texture_logging) {
+                    InstallTextureHook(current_device);
+                }
+                else {
+                    RemoveTextureHook();
+                }
+            }
+            ImGui::SameLine();
+            ImGui::Text("%zu", logged_textures.size());
+            if (ImGui::SmallButton("Texturen kopieren")) {
+                ImGui::SetClipboardText(FormatTextureLog().c_str());
+            }
         }
         ImGui::EndChild();
     }
@@ -666,6 +758,7 @@ void GuildWindow::SignalTerminate()
 {
     GW::UI::RemoveKeydownCallback(&key_hook_entry);
     GW::UI::RemoveKeyupCallback(&key_hook_entry);
+    RemoveTextureHook();
     ToolboxUIPlugin::SignalTerminate();
 }
 
@@ -691,8 +784,9 @@ void GuildWindow::DrawSettings()
     ImGui::Checkbox("Rohwerte (Typ/Status/Offline) anzeigen", &show_raw_values);
 }
 
-void GuildWindow::Draw(IDirect3DDevice9*)
+void GuildWindow::Draw(IDirect3DDevice9* device)
 {
+    current_device = device;
     if (!*GetVisiblePtr()) {
         was_visible = false;
         return;
