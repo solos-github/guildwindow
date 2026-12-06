@@ -16,7 +16,7 @@
 #include "PluginUtils.h"
 
 namespace {
-    enum class SortMode : int { ByRank, ByName, ByOnline };
+    enum class SortMode : int { ByOnline, ByName, ByRank };
 
     struct MemberRow {
         const GW::GuildPlayer* player = nullptr;
@@ -27,7 +27,7 @@ namespace {
 
     bool only_online = false;
     bool show_raw_values = false;
-    int sort_mode = static_cast<int>(SortMode::ByRank);
+    int sort_mode = static_cast<int>(SortMode::ByOnline);
     char search_buffer[64] = {};
 
     const ImVec4 online_color(0.71f, 0.80f, 0.60f, 1.0f);
@@ -206,7 +206,20 @@ namespace {
         ImGui::Checkbox("Nur online", &only_online);
         ImGui::SameLine();
         ImGui::SetNextItemWidth(120.0f);
-        ImGui::Combo("##sort", &sort_mode, "Nach Rang\0Name A-Z\0Online zuerst\0");
+        ImGui::Combo("##sort", &sort_mode, "Online zuerst\0Name A-Z\0Rang-Typ (experimentell)\0");
+
+        if (show_raw_values && ImGui::SmallButton("Rohdaten kopieren")) {
+            std::string dump;
+            for (const auto& row : all_rows) {
+                const auto& entry = *row.player;
+                char line[512];
+                std::snprintf(line, sizeof(line), "%s|type=%u|status=%u|offline=%u|invite_time=%u|inviter=%s|promoter=%s|current_empty=%d\n",
+                    row.name.c_str(), entry.member_type, entry.status, entry.offline, entry.invite_time,
+                    PluginUtils::WStringToString(entry.inviter_name).c_str(), PluginUtils::WStringToString(entry.promoter_name).c_str(), entry.current_name[0] ? 0 : 1);
+                dump += line;
+            }
+            ImGui::SetClipboardText(dump.c_str());
+        }
 
         const auto needle = ToLowerUtf8(search_buffer);
         std::vector<const MemberRow*> rows;
