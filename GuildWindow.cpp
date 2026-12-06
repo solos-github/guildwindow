@@ -207,13 +207,96 @@ namespace {
         return format == D3DFMT_X8R8G8B8 ? (value | 0xFF000000u) : value;
     }
 
+
+    bool IsDxtFormat(const uint32_t format)
+    {
+        return format == D3DFMT_DXT1 || format == D3DFMT_DXT3 || format == D3DFMT_DXT5;
+    }
+
+    uint32_t PackColor(const uint32_t a, const uint32_t r, const uint32_t g, const uint32_t b)
+    {
+        return (a << 24) | (r << 16) | (g << 8) | b;
+    }
+
+    void DecodeDxtBlock(const uint8_t* block, const uint32_t format, uint32_t (&out)[16])
+    {
+        const auto color_block = format == D3DFMT_DXT1 ? block : block + 8;
+        const auto c0 = static_cast<uint32_t>(color_block[0]) | (static_cast<uint32_t>(color_block[1]) << 8);
+        const auto c1 = static_cast<uint32_t>(color_block[2]) | (static_cast<uint32_t>(color_block[3]) << 8);
+        uint32_t r[4], g[4], b[4], a[4] = {255, 255, 255, 255};
+        r[0] = ((c0 >> 11) & 31) * 255 / 31;
+        g[0] = ((c0 >> 5) & 63) * 255 / 63;
+        b[0] = (c0 & 31) * 255 / 31;
+        r[1] = ((c1 >> 11) & 31) * 255 / 31;
+        g[1] = ((c1 >> 5) & 63) * 255 / 63;
+        b[1] = (c1 & 31) * 255 / 31;
+        if (c0 > c1 || format != D3DFMT_DXT1) {
+            r[2] = (2 * r[0] + r[1]) / 3;
+            g[2] = (2 * g[0] + g[1]) / 3;
+            b[2] = (2 * b[0] + b[1]) / 3;
+            r[3] = (r[0] + 2 * r[1]) / 3;
+            g[3] = (g[0] + 2 * g[1]) / 3;
+            b[3] = (b[0] + 2 * b[1]) / 3;
+        }
+        else {
+            r[2] = (r[0] + r[1]) / 2;
+            g[2] = (g[0] + g[1]) / 2;
+            b[2] = (b[0] + b[1]) / 2;
+            r[3] = g[3] = b[3] = 0;
+            a[3] = 0;
+        }
+        uint32_t alpha[16];
+        for (auto& value : alpha) {
+            value = 255;
+        }
+        if (format == D3DFMT_DXT3) {
+            for (int i = 0; i < 16; ++i) {
+                const auto byte = block[i / 2];
+                alpha[i] = ((i % 2 == 0 ? byte & 0xF : byte >> 4)) * 17;
+            }
+        }
+        else if (format == D3DFMT_DXT5) {
+            uint32_t table[8];
+            table[0] = block[0];
+            table[1] = block[1];
+            if (table[0] > table[1]) {
+                for (uint32_t i = 1; i < 7; ++i) {
+                    table[i + 1] = ((7 - i) * table[0] + i * table[1]) / 7;
+                }
+            }
+            else {
+                for (uint32_t i = 1; i < 5; ++i) {
+                    table[i + 1] = ((5 - i) * table[0] + i * table[1]) / 5;
+                }
+                table[6] = 0;
+                table[7] = 255;
+            }
+            uint64_t bits = 0;
+            for (int i = 0; i < 6; ++i) {
+                bits |= static_cast<uint64_t>(block[2 + i]) << (8 * i);
+            }
+            for (int i = 0; i < 16; ++i) {
+                alpha[i] = table[(bits >> (3 * i)) & 7];
+            }
+        }
+        const auto indices = static_cast<uint32_t>(color_block[4]) | (static_cast<uint32_t>(color_block[5]) << 8) | (static_cast<uint32_t>(color_block[6]) << 16) | (static_cast<uint32_t>(color_block[7]) << 24);
+        for (int i = 0; i < 16; ++i) {
+            const auto index = (indices >> (2 * i)) & 3;
+            out[i] = PackColor(format == D3DFMT_DXT1 ? a[index] : alpha[i], r[index], g[index], b[index]);
+        }
+    }
+
     bool SaveTextureToTga(IDirect3DDevice9* device, IDirect3DTexture9* texture, const std::filesystem::path& path)
     {
         D3DSURFACE_DESC desc{};
         if (FAILED(texture->GetLevelDesc(0, &desc))) {
             return false;
         }
-        if (desc.Format != D3DFMT_A8R8G8B8 && desc.Format != D3DFMT_X8R8G8B8 && desc.Format != D3DFMT_A4R4G4B4) {
+        const auto compressed = IsDxtFormat(desc.Format);
+        if (!compressed && desc.Format != D3DFMT_A8R8G8B8 && desc.Format != D3DFMT_X8R8G8B8 && desc.Format != D3DFMT_A4R4G4B4) {
+            return false;
+        }
+        if (compressed && desc.Pool == D3DPOOL_DEFAULT) {
             return false;
         }
         IDirect3DSurface9* level = nullptr;
@@ -242,10 +325,29 @@ namespace {
         if (SUCCEEDED(readable->LockRect(&locked, nullptr, D3DLOCK_READONLY))) {
             std::vector<uint32_t> pixels(static_cast<size_t>(desc.Width) * desc.Height);
             const auto bytes_per_pixel = desc.Format == D3DFMT_A4R4G4B4 ? 2u : 4u;
-            for (UINT y = 0; y < desc.Height; ++y) {
-                const auto row = static_cast<const uint8_t*>(locked.pBits) + static_cast<size_t>(y) * locked.Pitch;
-                for (UINT x = 0; x < desc.Width; ++x) {
-                    pixels[static_cast<size_t>(y) * desc.Width + x] = ConvertPixel(row + static_cast<size_t>(x) * bytes_per_pixel, desc.Format);
+            if (compressed) {
+                const auto block_size = desc.Format == D3DFMT_DXT1 ? 8u : 16u;
+                for (UINT block_y = 0; block_y * 4 < desc.Height; ++block_y) {
+                    for (UINT block_x = 0; block_x * 4 < desc.Width; ++block_x) {
+                        uint32_t decoded[16];
+                        const auto block = static_cast<const uint8_t*>(locked.pBits) + static_cast<size_t>(block_y) * locked.Pitch + static_cast<size_t>(block_x) * block_size;
+                        DecodeDxtBlock(block, desc.Format, decoded);
+                        for (UINT i = 0; i < 16; ++i) {
+                            const auto x = block_x * 4 + i % 4;
+                            const auto y = block_y * 4 + i / 4;
+                            if (x < desc.Width && y < desc.Height) {
+                                pixels[static_cast<size_t>(y) * desc.Width + x] = decoded[i];
+                            }
+                        }
+                    }
+                }
+            }
+            else {
+                for (UINT y = 0; y < desc.Height; ++y) {
+                    const auto row = static_cast<const uint8_t*>(locked.pBits) + static_cast<size_t>(y) * locked.Pitch;
+                    for (UINT x = 0; x < desc.Width; ++x) {
+                        pixels[static_cast<size_t>(y) * desc.Width + x] = ConvertPixel(row + static_cast<size_t>(x) * bytes_per_pixel, desc.Format);
+                    }
                 }
             }
             readable->UnlockRect();
