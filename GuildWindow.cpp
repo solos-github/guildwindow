@@ -660,7 +660,7 @@ namespace {
 
     std::filesystem::path CapeCachePath(const std::string& key)
     {
-        return settings_directory / "capes" / (key + ".tga");
+        return settings_directory / "capes_v2" / (key + ".tga");
     }
 
     bool WriteTgaFile(const std::filesystem::path& path, const std::vector<uint32_t>& pixels, const uint32_t width, const uint32_t height)
@@ -759,14 +759,36 @@ namespace {
         cape_textures.clear();
     }
 
-    const void* FindCapeCandidate()
+    struct CapeCandidate {
+        const void* pointer;
+        uint32_t frames_seen;
+        std::vector<uint32_t> pixels;
+    };
+
+    std::vector<CapeCandidate> capture_candidates;
+
+    void CollectCapeCandidates()
     {
-        const void* best = nullptr;
-        uint32_t best_count = 0;
+        capture_candidates.clear();
         for (const auto& [pointer, entry] : cape_seen) {
-            if (entry.first_frame >= capture_start_frame && entry.last_frame + 3 >= frame_counter && entry.frames_seen >= 10 && entry.frames_seen > best_count) {
-                best = pointer;
-                best_count = entry.frames_seen;
+            if (entry.first_frame < capture_start_frame || entry.last_frame + 3 < frame_counter || entry.frames_seen < 10 || capture_candidates.size() >= 8) {
+                continue;
+            }
+            std::vector<uint32_t> pixels;
+            if (ReadGameCapePixels(pointer, pixels)) {
+                capture_candidates.push_back({pointer, entry.frames_seen, std::move(pixels)});
+            }
+        }
+    }
+
+    const CapeCandidate* PickCeasedCandidate()
+    {
+        const CapeCandidate* best = nullptr;
+        for (const auto& candidate : capture_candidates) {
+            const auto found = cape_seen.find(candidate.pointer);
+            const auto ceased = found == cape_seen.end() || found->second.last_frame + 5 < frame_counter;
+            if (ceased && (!best || candidate.frames_seen > best->frames_seen)) {
+                best = &candidate;
             }
         }
         return best;
@@ -778,29 +800,31 @@ namespace {
         capture_stage = CaptureStage::Waiting;
         capture_start_frame = frame_counter;
         capture_key = key;
+        capture_candidates.clear();
         OpenNativeGuildWindow();
     }
 
     void ProgressCapeCapture(IDirect3DDevice9* device)
     {
         if (capture_stage == CaptureStage::Waiting && frame_counter - capture_start_frame >= 40) {
-            std::vector<uint32_t> pixels;
-            if (const auto candidate = FindCapeCandidate(); candidate && ReadGameCapePixels(candidate, pixels)) {
-                if (const auto texture = CreateOwnTexture(device, pixels, 256, 128)) {
+            CollectCapeCandidates();
+            OpenNativeGuildWindow();
+            capture_stage = CaptureStage::Closing;
+            capture_stage_frame = frame_counter;
+        }
+        else if (capture_stage == CaptureStage::Closing && frame_counter - capture_stage_frame >= 25) {
+            if (const auto chosen = PickCeasedCandidate()) {
+                if (const auto texture = CreateOwnTexture(device, chosen->pixels, 256, 128)) {
                     cape_textures[capture_key] = texture;
                     std::error_code error;
                     std::filesystem::create_directories(CapeCachePath(capture_key).parent_path(), error);
-                    WriteTgaFile(CapeCachePath(capture_key), pixels, 256, 128);
+                    WriteTgaFile(CapeCachePath(capture_key), chosen->pixels, 256, 128);
                 }
             }
             if (!cape_textures.contains(capture_key)) {
                 cape_missing.insert(capture_key);
             }
-            OpenNativeGuildWindow();
-            capture_stage = CaptureStage::Closing;
-            capture_stage_frame = frame_counter;
-        }
-        else if (capture_stage == CaptureStage::Closing && frame_counter - capture_stage_frame >= 15) {
+            capture_candidates.clear();
             capture_stage = CaptureStage::Idle;
         }
     }
