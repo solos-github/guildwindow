@@ -15,6 +15,9 @@
 #include <d3d9.h>
 #include <shlobj.h>
 
+#pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "ole32.lib")
+
 #include <GWCA/Constants/Constants.h>
 #include <GWCA/Context/GuildContext.h>
 #include <GWCA/Managers/GameThreadMgr.h>
