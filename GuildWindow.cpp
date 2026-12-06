@@ -1,6 +1,7 @@
 #include "GuildWindow.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -52,6 +53,50 @@ namespace {
     bool was_visible = false;
     bool only_online = false;
     bool show_raw_values = false;
+
+    std::string frame_dump;
+    std::atomic<bool> frame_dump_ready{false};
+    int frame_dump_root = 0;
+
+    bool IsDescendantOf(GW::UI::Frame* frame, const uint32_t root_id)
+    {
+        auto current = frame;
+        for (int depth = 0; current && depth < 32; ++depth) {
+            if (current->frame_id == root_id) {
+                return true;
+            }
+            const auto parent = current->relation.parent;
+            current = parent ? parent->GetFrame() : nullptr;
+        }
+        return false;
+    }
+
+    void CollectFrameDump(const uint32_t root_id)
+    {
+        std::string result;
+        const auto root_frame = GW::UI::GetRootFrame();
+        const auto root_frame_id = root_frame ? root_frame->frame_id : 0u;
+        for (uint32_t id = 0; id < 8000; ++id) {
+            const auto frame = GW::UI::GetFrameById(id);
+            if (!frame) {
+                continue;
+            }
+            const auto parent = frame->relation.parent ? frame->relation.parent->GetFrame() : nullptr;
+            const auto parent_id = parent ? parent->frame_id : 0u;
+            if (root_id == 0 ? parent_id != root_frame_id : !IsDescendantOf(frame, root_id)) {
+                continue;
+            }
+            const auto top_left = frame->position.GetTopLeftOnScreen(frame);
+            const auto size = frame->position.GetSizeOnScreen(frame);
+            char line[256];
+            std::snprintf(line, sizeof(line), "id=%u parent=%u offset=%u type=%u tmpl=%u vis=0x%X state=0x%X pos=%.0f,%.0f size=%.0fx%.0f\n",
+                frame->frame_id, parent_id, frame->child_offset_id, frame->type, frame->template_type, frame->visibility_flags, frame->frame_state,
+                top_left.x, top_left.y, size.x, size.y);
+            result += line;
+        }
+        frame_dump = std::move(result);
+        frame_dump_ready = true;
+    }
     int sort_mode = static_cast<int>(SortMode::ByRank);
     char search_buffer[64] = {};
 
@@ -573,6 +618,18 @@ namespace {
             const auto author = PluginUtils::WStringToString(context.announcement_author);
             ImGui::TextWrapped("%s", announcement.c_str());
             ImGui::TextDisabled("- %s", author.c_str());
+        }
+        if (show_raw_values) {
+            ImGui::Separator();
+            ImGui::SetNextItemWidth(100.0f);
+            ImGui::InputInt("Frame-ID (0 = oberste Ebene)", &frame_dump_root);
+            if (ImGui::SmallButton("Frame-Baum kopieren")) {
+                const auto root_id = static_cast<uint32_t>(std::max(frame_dump_root, 0));
+                GW::GameThread::Enqueue([root_id] { CollectFrameDump(root_id); });
+            }
+            if (frame_dump_ready.exchange(false)) {
+                ImGui::SetClipboardText(frame_dump.c_str());
+            }
         }
         ImGui::EndChild();
     }
