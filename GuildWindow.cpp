@@ -515,6 +515,36 @@ namespace {
 
     const ImVec4 online_color(0.71f, 0.80f, 0.60f, 1.0f);
     const ImVec4 offline_color(0.52f, 0.55f, 0.57f, 1.0f);
+    const ImVec4 away_color(0.90f, 0.72f, 0.30f, 1.0f);
+    const ImVec4 busy_color(0.85f, 0.40f, 0.38f, 1.0f);
+
+    const char* PresenceText(const MemberRow& row)
+    {
+        if (!row.online) {
+            return "Offline";
+        }
+        if (row.member_type == 2) {
+            return "Nicht st\xC3\xB6ren";
+        }
+        if (row.member_type == 3) {
+            return "Abwesend";
+        }
+        return "Online";
+    }
+
+    ImVec4 PresenceColor(const MemberRow& row)
+    {
+        if (!row.online) {
+            return offline_color;
+        }
+        if (row.member_type == 2) {
+            return busy_color;
+        }
+        if (row.member_type == 3) {
+            return away_color;
+        }
+        return online_color;
+    }
     const ImVec4 chip_neutral_color(0.62f, 0.66f, 0.70f, 1.0f);
 
     class StyleScope {
@@ -938,7 +968,7 @@ namespace {
         }
         ImGui::TextDisabled("Status");
         ImGui::SameLine();
-        ImGui::TextColored(row.online ? online_color : offline_color, row.invited ? "Eingeladen" : (row.online ? "Online" : "Offline"));
+        ImGui::TextColored(row.invited ? offline_color : PresenceColor(row), "%s", row.invited ? "Eingeladen" : PresenceText(row));
         if (!row.invited && !row.online) {
             ImGui::TextDisabled("Zuletzt online");
             ImGui::SameLine();
@@ -980,7 +1010,7 @@ namespace {
             row.status = ReadField(player, offset_status);
             row.member_type = ReadField(player, offset_member_type);
             row.invited = row.status == 1;
-            row.online = row.member_type == 1 && !row.invited;
+            row.online = row.member_type >= 1 && row.member_type <= 3 && !row.invited;
             rows.push_back(std::move(row));
         }
         return rows;
@@ -1008,7 +1038,7 @@ namespace {
         const auto width = ImGui::GetContentRegionAvail().x;
         const auto dot_pos = ImGui::GetCursorScreenPos();
         const auto line_height = ImGui::GetTextLineHeight();
-        ImGui::GetWindowDrawList()->AddCircleFilled(ImVec2(dot_pos.x + 6.0f, dot_pos.y + line_height * 0.5f), 4.0f, ImGui::ColorConvertFloat4ToU32(row.online ? online_color : offline_color));
+        ImGui::GetWindowDrawList()->AddCircleFilled(ImVec2(dot_pos.x + 6.0f, dot_pos.y + line_height * 0.5f), 4.0f, ImGui::ColorConvertFloat4ToU32(PresenceColor(row)));
         ImGui::SetCursorPosX(start_x + 18.0f);
         ImGui::PushStyleColor(ImGuiCol_Text, row.online ? ImVec4(0.92f, 0.93f, 0.94f, 1.0f) : offline_color);
         const bool clicked = ImGui::Selectable(row.name.c_str(), false, ImGuiSelectableFlags_AllowDoubleClick, ImVec2(width - actions_width - 18.0f, 0.0f));
@@ -1031,7 +1061,7 @@ namespace {
             }
             ImGui::EndPopup();
         }
-        const auto status_text = row.online ? std::string("Online") : FormatAgo(row.unknown_100);
+        const auto status_text = row.online ? std::string(PresenceText(row)) : FormatAgo(row.unknown_100);
         char raw_text[64] = {};
         if (show_raw_values) {
             std::snprintf(raw_text, sizeof(raw_text), "t=%u s=%u o=%u", row.member_type, row.status, row.minutes);
@@ -1042,7 +1072,7 @@ namespace {
             status_x = start_x + width - 150.0f - spacing * 2.0f - ImGui::CalcTextSize(status_text.c_str()).x - spacing - ImGui::CalcTextSize(raw_text).x;
         }
         ImGui::SameLine(status_x);
-        ImGui::TextColored(row.online ? online_color : offline_color, "%s", status_text.c_str());
+        ImGui::TextColored(PresenceColor(row), "%s", status_text.c_str());
         if (show_raw_values) {
             ImGui::SameLine();
             ImGui::TextDisabled("%s", raw_text);
