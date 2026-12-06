@@ -83,18 +83,25 @@ namespace {
             }
             const auto parent = frame->relation.parent ? frame->relation.parent->GetFrame() : nullptr;
             const auto parent_id = parent ? parent->frame_id : 0u;
-            if (root_id == 0 ? parent_id != root_frame_id : !IsDescendantOf(frame, root_id)) {
-                continue;
-            }
             const auto top_left = frame->position.GetTopLeftOnScreen(frame);
             const auto size = frame->position.GetSizeOnScreen(frame);
+            if (root_id == UINT32_MAX) {
+                if (frame->visibility_flags == 0 || size.x <= 0.0f || size.y <= 0.0f || size.x >= 2000.0f) {
+                    continue;
+                }
+            }
+            else if (root_id == 0 ? parent_id != root_frame_id : !IsDescendantOf(frame, root_id)) {
+                continue;
+            }
             char line[256];
             std::snprintf(line, sizeof(line), "id=%u parent=%u offset=%u type=%u tmpl=%u vis=0x%X state=0x%X pos=%.0f,%.0f size=%.0fx%.0f\n",
                 frame->frame_id, parent_id, frame->child_offset_id, frame->type, frame->template_type, frame->visibility_flags, frame->frame_state,
                 top_left.x, top_left.y, size.x, size.y);
             result += line;
         }
-        frame_dump = std::move(result);
+        char header[64];
+        std::snprintf(header, sizeof(header), "root=%u lines=%zu\n", root_id, static_cast<size_t>(std::ranges::count(result, '\n')));
+        frame_dump = header + result;
         frame_dump_ready = true;
     }
     int sort_mode = static_cast<int>(SortMode::ByRank);
@@ -622,9 +629,9 @@ namespace {
         if (show_raw_values) {
             ImGui::Separator();
             ImGui::SetNextItemWidth(100.0f);
-            ImGui::InputInt("Frame-ID (0 = oberste Ebene)", &frame_dump_root);
+            ImGui::InputInt("Frame-ID (0 = oberste Ebene, -1 = sichtbare)", &frame_dump_root);
             if (ImGui::SmallButton("Frame-Baum kopieren")) {
-                const auto root_id = static_cast<uint32_t>(std::max(frame_dump_root, 0));
+                const auto root_id = frame_dump_root < 0 ? UINT32_MAX : static_cast<uint32_t>(frame_dump_root);
                 GW::GameThread::Enqueue([root_id] { CollectFrameDump(root_id); });
             }
             if (frame_dump_ready.exchange(false)) {
