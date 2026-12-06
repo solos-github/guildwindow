@@ -1,0 +1,418 @@
+#include "GuildWindow.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <string>
+#include <vector>
+
+#include <GWCA/Constants/Constants.h>
+#include <GWCA/Context/GuildContext.h>
+#include <GWCA/Managers/GameThreadMgr.h>
+#include <GWCA/Managers/GuildMgr.h>
+#include <GWCA/Managers/MapMgr.h>
+#include <GWCA/Managers/PartyMgr.h>
+#include <GWCA/Managers/UIMgr.h>
+
+#include "PluginUtils.h"
+
+namespace {
+    enum class SortMode : int { ByRank, ByName, ByOnline };
+
+    struct MemberRow {
+        const GW::GuildPlayer* player = nullptr;
+        std::string name;
+        std::wstring wide_name;
+        bool online = false;
+    };
+
+    bool only_online = false;
+    bool show_raw_values = false;
+    int sort_mode = static_cast<int>(SortMode::ByRank);
+    char search_buffer[64] = {};
+
+    const ImVec4 online_color(0.71f, 0.80f, 0.60f, 1.0f);
+    const ImVec4 offline_color(0.52f, 0.55f, 0.57f, 1.0f);
+    const ImVec4 chip_neutral_color(0.62f, 0.66f, 0.70f, 1.0f);
+
+    class StyleScope {
+    public:
+        StyleScope()
+        {
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 8.0f);
+            ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 6.0f);
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f, 12.0f));
+            ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8.0f, 6.0f));
+            ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.10f, 0.11f, 0.12f, 0.96f));
+            ImGui::PushStyleColor(ImGuiCol_TitleBg, ImVec4(0.12f, 0.13f, 0.14f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_TitleBgActive, ImVec4(0.14f, 0.15f, 0.16f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1.0f, 1.0f, 1.0f, 0.08f));
+            ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.06f, 0.07f, 0.08f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(1.0f, 1.0f, 1.0f, 0.00f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.71f, 0.80f, 0.60f, 0.18f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.71f, 0.80f, 0.60f, 0.30f));
+            ImGui::PushStyleColor(ImGuiCol_Header, ImVec4(1.0f, 1.0f, 1.0f, 0.04f));
+            ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ImVec4(1.0f, 1.0f, 1.0f, 0.08f));
+            ImGui::PushStyleColor(ImGuiCol_HeaderActive, ImVec4(1.0f, 1.0f, 1.0f, 0.12f));
+            ImGui::PushStyleColor(ImGuiCol_Tab, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+            ImGui::PushStyleColor(ImGuiCol_TabHovered, ImVec4(1.0f, 1.0f, 1.0f, 0.08f));
+            ImGui::PushStyleColor(ImGuiCol_TabSelected, ImVec4(1.0f, 1.0f, 1.0f, 0.06f));
+        }
+        ~StyleScope()
+        {
+            ImGui::PopStyleColor(14);
+            ImGui::PopStyleVar(4);
+        }
+        StyleScope(const StyleScope&) = delete;
+        StyleScope& operator=(const StyleScope&) = delete;
+    };
+
+    void ScaledText(const char* text, const ImVec4& color, const float scale)
+    {
+        const auto pos = ImGui::GetCursorScreenPos();
+        const auto size = ImGui::CalcTextSize(text);
+        ImGui::GetWindowDrawList()->AddText(ImGui::GetFont(), ImGui::GetFontSize() * scale, pos, ImGui::ColorConvertFloat4ToU32(color), text);
+        ImGui::Dummy(ImVec2(size.x * scale, size.y * scale));
+    }
+
+    void Chip(const char* text, const ImVec4& color)
+    {
+        const auto pos = ImGui::GetCursorScreenPos();
+        const auto size = ImGui::CalcTextSize(text);
+        const auto total = ImVec2(size.x + 16.0f, size.y + 4.0f);
+        const auto draw_list = ImGui::GetWindowDrawList();
+        draw_list->AddRectFilled(pos, ImVec2(pos.x + total.x, pos.y + total.y), ImGui::ColorConvertFloat4ToU32(ImVec4(color.x, color.y, color.z, 0.22f)), 10.0f);
+        draw_list->AddText(ImVec2(pos.x + 8.0f, pos.y + 2.0f), ImGui::ColorConvertFloat4ToU32(color), text);
+        ImGui::Dummy(total);
+    }
+
+    std::string FormatPoints(const uint32_t value)
+    {
+        if (value >= 1000000) {
+            char buffer[32];
+            std::snprintf(buffer, sizeof(buffer), "%.2f Mio", static_cast<double>(value) / 1000000.0);
+            std::string text = buffer;
+            std::ranges::replace(text, '.', ',');
+            return text;
+        }
+        auto digits = std::to_string(value);
+        for (auto i = static_cast<int>(digits.size()) - 3; i > 0; i -= 3) {
+            digits.insert(static_cast<size_t>(i), ".");
+        }
+        return digits;
+    }
+
+    void DrawStat(const char* value, const char* label, const ImVec4& color)
+    {
+        ScaledText(value, color, 1.35f);
+        ImGui::TextDisabled("%s", label);
+    }
+
+    std::string ToLowerUtf8(const std::string& text)
+    {
+        return PluginUtils::ToLower(text);
+    }
+
+    std::vector<MemberRow> CollectRows(const GW::GuildRoster& roster)
+    {
+        std::vector<MemberRow> rows;
+        rows.reserve(roster.size());
+        for (uint32_t i = 0; i < roster.size(); ++i) {
+            const auto player = roster[i];
+            if (!player) {
+                continue;
+            }
+            const wchar_t* name = player->current_name[0] ? player->current_name : player->invited_name;
+            if (!name[0]) {
+                continue;
+            }
+            MemberRow row;
+            row.player = player;
+            row.wide_name = name;
+            row.name = PluginUtils::WStringToString(row.wide_name);
+            row.online = player->status != 0;
+            rows.push_back(std::move(row));
+        }
+        return rows;
+    }
+
+    void WhisperTo(const std::wstring& name)
+    {
+        GW::GameThread::Enqueue([name] {
+            GW::UI::SendUIMessage(GW::UI::UIMessage::kOpenWhisper, const_cast<wchar_t*>(name.c_str()));
+        });
+    }
+
+    void InviteToParty(const std::wstring& name)
+    {
+        GW::GameThread::Enqueue([name] {
+            GW::PartyMgr::InvitePlayer(name.c_str());
+        });
+    }
+
+    void DrawMemberRow(const MemberRow& row, const int id)
+    {
+        constexpr float actions_width = 240.0f;
+        ImGui::PushID(id);
+        const auto start_x = ImGui::GetCursorPosX();
+        const auto width = ImGui::GetContentRegionAvail().x;
+        const auto dot_pos = ImGui::GetCursorScreenPos();
+        const auto line_height = ImGui::GetTextLineHeight();
+        ImGui::GetWindowDrawList()->AddCircleFilled(ImVec2(dot_pos.x + 6.0f, dot_pos.y + line_height * 0.5f), 4.0f, ImGui::ColorConvertFloat4ToU32(row.online ? online_color : offline_color));
+        ImGui::SetCursorPosX(start_x + 18.0f);
+        ImGui::PushStyleColor(ImGuiCol_Text, row.online ? ImVec4(0.92f, 0.93f, 0.94f, 1.0f) : offline_color);
+        const bool clicked = ImGui::Selectable(row.name.c_str(), false, ImGuiSelectableFlags_AllowDoubleClick, ImVec2(width - actions_width - 18.0f, 0.0f));
+        ImGui::PopStyleColor();
+        if (clicked && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+            WhisperTo(row.wide_name);
+        }
+        if (ImGui::BeginPopupContextItem("member_context")) {
+            ImGui::TextDisabled("%s", row.name.c_str());
+            ImGui::Separator();
+            if (ImGui::MenuItem("Fl\xC3\xBCstern")) {
+                WhisperTo(row.wide_name);
+            }
+            if (ImGui::MenuItem("In Gruppe einladen", nullptr, false, row.online)) {
+                InviteToParty(row.wide_name);
+            }
+            if (ImGui::MenuItem("Namen kopieren")) {
+                ImGui::SetClipboardText(row.name.c_str());
+            }
+            ImGui::EndPopup();
+        }
+        ImGui::SameLine(start_x + width - actions_width);
+        ImGui::TextColored(row.online ? online_color : offline_color, row.online ? "Online" : "Offline");
+        if (show_raw_values) {
+            ImGui::SameLine();
+            ImGui::TextDisabled("t=%u s=%u o=%u", row.player->member_type, row.player->status, row.player->offline);
+        }
+        ImGui::SameLine(start_x + width - 150.0f);
+        if (ImGui::SmallButton("Fl\xC3\xBCstern")) {
+            WhisperTo(row.wide_name);
+        }
+        if (row.online) {
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Gruppe")) {
+                InviteToParty(row.wide_name);
+            }
+        }
+        ImGui::PopID();
+    }
+
+    void DrawMembersTab(const std::vector<MemberRow>& all_rows)
+    {
+        ImGui::SetNextItemWidth(180.0f);
+        ImGui::InputTextWithHint("##search", "Mitglied suchen ...", search_buffer, sizeof(search_buffer));
+        ImGui::SameLine();
+        ImGui::Checkbox("Nur online", &only_online);
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(120.0f);
+        ImGui::Combo("##sort", &sort_mode, "Nach Rang\0Name A-Z\0Online zuerst\0");
+
+        const auto needle = ToLowerUtf8(search_buffer);
+        std::vector<const MemberRow*> rows;
+        for (const auto& row : all_rows) {
+            if (only_online && !row.online) {
+                continue;
+            }
+            if (!needle.empty() && ToLowerUtf8(row.name).find(needle) == std::string::npos) {
+                continue;
+            }
+            rows.push_back(&row);
+        }
+
+        ImGui::BeginChild("member_list", ImVec2(0, 0), false);
+        if (rows.empty()) {
+            ImGui::TextDisabled("Kein Mitglied gefunden.");
+        }
+        else if (sort_mode == static_cast<int>(SortMode::ByRank)) {
+            std::vector<uint32_t> types;
+            for (const auto row : rows) {
+                types.push_back(row->player->member_type);
+            }
+            std::ranges::sort(types);
+            types.erase(std::ranges::unique(types).begin(), types.end());
+            int id = 0;
+            for (const auto type : types) {
+                size_t total = 0;
+                size_t online = 0;
+                for (const auto& row : all_rows) {
+                    if (row.player->member_type == type) {
+                        ++total;
+                        online += row.online ? 1 : 0;
+                    }
+                }
+                char header[64];
+                std::snprintf(header, sizeof(header), "Rang-Typ %u  (%zu / %zu online)###type_%u", type, online, total, type);
+                if (!ImGui::CollapsingHeader(header, ImGuiTreeNodeFlags_DefaultOpen)) {
+                    continue;
+                }
+                std::vector<const MemberRow*> group;
+                for (const auto row : rows) {
+                    if (row->player->member_type == type) {
+                        group.push_back(row);
+                    }
+                }
+                std::ranges::sort(group, [](const MemberRow* a, const MemberRow* b) {
+                    return a->online != b->online ? a->online : a->name < b->name;
+                });
+                for (const auto row : group) {
+                    DrawMemberRow(*row, id++);
+                }
+            }
+        }
+        else {
+            if (sort_mode == static_cast<int>(SortMode::ByName)) {
+                std::ranges::sort(rows, [](const MemberRow* a, const MemberRow* b) { return a->name < b->name; });
+            }
+            else {
+                std::ranges::sort(rows, [](const MemberRow* a, const MemberRow* b) {
+                    return a->online != b->online ? a->online : a->name < b->name;
+                });
+            }
+            int id = 0;
+            for (const auto row : rows) {
+                DrawMemberRow(*row, id++);
+            }
+        }
+        ImGui::EndChild();
+    }
+
+    void DrawInfoTab(const GW::Guild& guild, const GW::GuildContext& context)
+    {
+        const auto name = PluginUtils::WStringToString(guild.name);
+        const auto tag = PluginUtils::WStringToString(guild.tag);
+        ImGui::Text("%s [%s]", name.c_str(), tag.c_str());
+        ImGui::Separator();
+        const auto draw_line = [](const char* key, const std::string& value) {
+            ImGui::TextDisabled("%s", key);
+            ImGui::SameLine(ImGui::GetContentRegionAvail().x * 0.55f);
+            ImGui::TextUnformatted(value.c_str());
+        };
+        draw_line("Rang", std::to_string(guild.rank));
+        draw_line("Wertung", FormatPoints(guild.rating));
+        draw_line("Qualifikationspunkte", FormatPoints(guild.qualifier_point));
+        draw_line("B\xC3\xBCndnisbelohnungspunkte", FormatPoints(guild.faction_point) + (guild.faction == 0 ? " (Kurzick)" : " (Luxon)"));
+        if (context.announcement[0]) {
+            ImGui::Separator();
+            const auto announcement = PluginUtils::WStringToString(context.announcement);
+            const auto author = PluginUtils::WStringToString(context.announcement_author);
+            ImGui::TextWrapped("%s", announcement.c_str());
+            ImGui::TextDisabled("- %s", author.c_str());
+        }
+        ImGui::Separator();
+        if (ImGui::Button("Zur Gildenhalle")) {
+            GW::GameThread::Enqueue([] { GW::GuildMgr::TravelGH(); });
+        }
+    }
+}
+
+DLLAPI ToolboxPlugin* ToolboxPluginInstance()
+{
+    static GuildWindow instance;
+    return &instance;
+}
+
+GuildWindow::GuildWindow()
+{
+    can_close = true;
+    can_show_in_main_window = true;
+}
+
+void GuildWindow::Initialize(ImGuiContext* ctx, const ImGuiAllocFns allocator_fns, const HMODULE toolbox_dll)
+{
+    ToolboxUIPlugin::Initialize(ctx, allocator_fns, toolbox_dll);
+}
+
+void GuildWindow::SignalTerminate()
+{
+    ToolboxUIPlugin::SignalTerminate();
+}
+
+void GuildWindow::LoadSettings(const wchar_t* folder)
+{
+    ToolboxUIPlugin::LoadSettings(folder);
+    LoadSetting("only_online", only_online);
+    LoadSetting("show_raw_values", show_raw_values);
+    LoadSetting("sort_mode", sort_mode);
+}
+
+void GuildWindow::SaveSettings(const wchar_t* folder)
+{
+    SaveSetting("only_online", only_online);
+    SaveSetting("show_raw_values", show_raw_values);
+    SaveSetting("sort_mode", sort_mode);
+    ToolboxUIPlugin::SaveSettings(folder);
+}
+
+void GuildWindow::DrawSettings()
+{
+    ToolboxUIPlugin::DrawSettings();
+    ImGui::Checkbox("Rohwerte (Typ/Status/Offline) anzeigen", &show_raw_values);
+}
+
+void GuildWindow::Draw(IDirect3DDevice9*)
+{
+    if (!*GetVisiblePtr()) {
+        return;
+    }
+    if (GW::Map::GetInstanceType() == GW::Constants::InstanceType::Loading) {
+        return;
+    }
+    const StyleScope style_scope;
+    ImGui::SetNextWindowSize(ImVec2(560.0f, 600.0f), ImGuiCond_FirstUseEver);
+    if (!ImGui::Begin(Name(), GetVisiblePtr(), GetWinFlags())) {
+        ImGui::End();
+        return;
+    }
+
+    const auto context = GW::GetGuildContext();
+    const auto guild = GW::GuildMgr::GetPlayerGuild();
+    if (!context || !guild || !context->player_roster.valid()) {
+        ImGui::TextDisabled("Keine Gildendaten verf\xC3\xBCgbar.");
+        ImGui::End();
+        return;
+    }
+
+    const auto rows = CollectRows(context->player_roster);
+    const auto online_count = static_cast<size_t>(std::ranges::count_if(rows, [](const MemberRow& row) { return row.online; }));
+
+    const auto name = PluginUtils::WStringToString(guild->name);
+    const auto tag = PluginUtils::WStringToString(guild->tag);
+    const auto title = name + " [" + tag + "]";
+    ScaledText(title.c_str(), ImVec4(0.92f, 0.93f, 0.94f, 1.0f), 1.5f);
+    Chip(guild->faction == 0 ? "Kurzick" : "Luxon", guild->faction == 0 ? online_color : ImVec4(0.55f, 0.70f, 0.90f, 1.0f));
+    ImGui::SameLine();
+    char rank_text[64];
+    std::snprintf(rank_text, sizeof(rank_text), "Rang %u \xC2\xB7 Wertung %s", guild->rank, FormatPoints(guild->rating).c_str());
+    Chip(rank_text, chip_neutral_color);
+    ImGui::Separator();
+
+    if (ImGui::BeginTable("guild_stats", 3)) {
+        char online_text[16];
+        char members_text[16];
+        std::snprintf(online_text, sizeof(online_text), "%zu", online_count);
+        std::snprintf(members_text, sizeof(members_text), "%zu", rows.size());
+        const auto points_text = FormatPoints(guild->faction_point);
+        ImGui::TableNextColumn();
+        DrawStat(online_text, "ONLINE", online_color);
+        ImGui::TableNextColumn();
+        DrawStat(members_text, "MITGLIEDER", ImVec4(0.92f, 0.93f, 0.94f, 1.0f));
+        ImGui::TableNextColumn();
+        DrawStat(points_text.c_str(), "B\xC3\x9CNDNISPUNKTE", ImVec4(0.92f, 0.93f, 0.94f, 1.0f));
+        ImGui::EndTable();
+    }
+    ImGui::Separator();
+
+    if (ImGui::BeginTabBar("guild_tabs")) {
+        if (ImGui::BeginTabItem("Mitglieder")) {
+            DrawMembersTab(rows);
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Gilde")) {
+            DrawInfoTab(*guild, *context);
+            ImGui::EndTabItem();
+        }
+        ImGui::EndTabBar();
+    }
+    ImGui::End();
+}
