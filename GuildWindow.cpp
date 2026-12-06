@@ -208,7 +208,7 @@ namespace {
         ImGui::SetNextItemWidth(120.0f);
         ImGui::Combo("##sort", &sort_mode, "Online zuerst\0Name A-Z\0Rang-Typ (experimentell)\0");
 
-        if (show_raw_values && ImGui::SmallButton("Rohdaten kopieren")) {
+        if (ImGui::SmallButton("Rohdaten kopieren")) {
             std::string dump;
             for (const auto& row : all_rows) {
                 const auto& entry = *row.player;
