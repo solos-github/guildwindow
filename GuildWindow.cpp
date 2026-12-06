@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <functional>
 #include <string>
 #include <vector>
@@ -124,6 +125,8 @@ namespace {
     bool texture_logging = false;
     std::vector<TextureInfo> logged_textures;
     IDirect3DDevice9* current_device = nullptr;
+    std::string texture_save_result;
+    int texture_hit_limit = 2500;
 
     HRESULT __stdcall HookedSetTexture(IDirect3DDevice9* device, const DWORD stage, IDirect3DBaseTexture9* texture)
     {
@@ -135,6 +138,7 @@ namespace {
                     ++found->hits;
                 }
                 else if (logged_textures.size() < 4000) {
+                    texture->AddRef();
                     logged_textures.push_back({texture, desc.Width, desc.Height, static_cast<uint32_t>(desc.Format), desc.Usage, static_cast<uint32_t>(desc.Pool), 1});
                 }
             }
@@ -170,6 +174,116 @@ namespace {
             VirtualProtect(patched_slot, sizeof(void*), old_protect, &old_protect);
         }
         patched_slot = nullptr;
+    }
+
+
+    void ClearLoggedTextures()
+    {
+        for (const auto& info : logged_textures) {
+            const_cast<IDirect3DTexture9*>(static_cast<const IDirect3DTexture9*>(info.pointer))->Release();
+        }
+        logged_textures.clear();
+    }
+
+    uint32_t ConvertPixel(const uint8_t* source, const uint32_t format)
+    {
+        if (format == D3DFMT_A4R4G4B4) {
+            const auto value = static_cast<uint32_t>(source[0]) | (static_cast<uint32_t>(source[1]) << 8);
+            const auto a = ((value >> 12) & 0xF) * 17;
+            const auto r = ((value >> 8) & 0xF) * 17;
+            const auto g = ((value >> 4) & 0xF) * 17;
+            const auto b = (value & 0xF) * 17;
+            return (a << 24) | (r << 16) | (g << 8) | b;
+        }
+        uint32_t value = 0;
+        std::memcpy(&value, source, sizeof(value));
+        return format == D3DFMT_X8R8G8B8 ? (value | 0xFF000000u) : value;
+    }
+
+    bool SaveTextureToTga(IDirect3DDevice9* device, IDirect3DTexture9* texture, const std::filesystem::path& path)
+    {
+        D3DSURFACE_DESC desc{};
+        if (FAILED(texture->GetLevelDesc(0, &desc))) {
+            return false;
+        }
+        if (desc.Format != D3DFMT_A8R8G8B8 && desc.Format != D3DFMT_X8R8G8B8 && desc.Format != D3DFMT_A4R4G4B4) {
+            return false;
+        }
+        IDirect3DSurface9* level = nullptr;
+        if (FAILED(texture->GetSurfaceLevel(0, &level))) {
+            return false;
+        }
+        IDirect3DSurface9* readable = nullptr;
+        bool owns_readable = false;
+        if (desc.Pool == D3DPOOL_DEFAULT) {
+            if (FAILED(device->CreateOffscreenPlainSurface(desc.Width, desc.Height, desc.Format, D3DPOOL_SYSTEMMEM, &readable, nullptr))) {
+                level->Release();
+                return false;
+            }
+            owns_readable = true;
+            if (FAILED(device->GetRenderTargetData(level, readable))) {
+                readable->Release();
+                level->Release();
+                return false;
+            }
+        }
+        else {
+            readable = level;
+        }
+        D3DLOCKED_RECT locked{};
+        bool saved = false;
+        if (SUCCEEDED(readable->LockRect(&locked, nullptr, D3DLOCK_READONLY))) {
+            std::vector<uint32_t> pixels(static_cast<size_t>(desc.Width) * desc.Height);
+            const auto bytes_per_pixel = desc.Format == D3DFMT_A4R4G4B4 ? 2u : 4u;
+            for (UINT y = 0; y < desc.Height; ++y) {
+                const auto row = static_cast<const uint8_t*>(locked.pBits) + static_cast<size_t>(y) * locked.Pitch;
+                for (UINT x = 0; x < desc.Width; ++x) {
+                    pixels[static_cast<size_t>(y) * desc.Width + x] = ConvertPixel(row + static_cast<size_t>(x) * bytes_per_pixel, desc.Format);
+                }
+            }
+            readable->UnlockRect();
+            uint8_t header[18] = {};
+            header[2] = 2;
+            header[12] = static_cast<uint8_t>(desc.Width & 0xFF);
+            header[13] = static_cast<uint8_t>(desc.Width >> 8);
+            header[14] = static_cast<uint8_t>(desc.Height & 0xFF);
+            header[15] = static_cast<uint8_t>(desc.Height >> 8);
+            header[16] = 32;
+            header[17] = 0x28;
+            if (FILE* file = nullptr; _wfopen_s(&file, path.c_str(), L"wb") == 0 && file) {
+                std::fwrite(header, 1, sizeof(header), file);
+                std::fwrite(pixels.data(), sizeof(uint32_t), pixels.size(), file);
+                std::fclose(file);
+                saved = true;
+            }
+        }
+        if (owns_readable) {
+            readable->Release();
+        }
+        level->Release();
+        return saved;
+    }
+
+    std::string SaveCandidateTextures(IDirect3DDevice9* device, const uint32_t hit_limit)
+    {
+        std::error_code error;
+        const auto directory = std::filesystem::temp_directory_path(error) / "GuildWindowTex";
+        std::filesystem::create_directories(directory, error);
+        size_t count = 0;
+        for (const auto& info : logged_textures) {
+            if (info.hits >= hit_limit) {
+                continue;
+            }
+            const auto texture = const_cast<IDirect3DTexture9*>(static_cast<const IDirect3DTexture9*>(info.pointer));
+            char name[96];
+            std::snprintf(name, sizeof(name), "tex_%p_%ux%u_fmt%u_hits%u.tga", info.pointer, info.width, info.height, info.format, info.hits);
+            if (SaveTextureToTga(device, texture, directory / name)) {
+                ++count;
+            }
+        }
+        char summary[64];
+        std::snprintf(summary, sizeof(summary), "%zu Texturen gespeichert in ", count);
+        return summary + directory.string();
     }
 
     std::string FormatTextureLog()
@@ -716,7 +830,7 @@ namespace {
                 ImGui::SetClipboardText(frame_dump.c_str());
             }
             if (ImGui::Checkbox("Texturen protokollieren", &texture_logging)) {
-                logged_textures.clear();
+                ClearLoggedTextures();
                 if (texture_logging) {
                     InstallTextureHook(current_device);
                 }
@@ -728,6 +842,16 @@ namespace {
             ImGui::Text("%zu", logged_textures.size());
             if (ImGui::SmallButton("Texturen kopieren")) {
                 ImGui::SetClipboardText(FormatTextureLog().c_str());
+            }
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(100.0f);
+            ImGui::InputInt("Zugriffe unter", &texture_hit_limit);
+            if (ImGui::SmallButton("Kandidaten speichern") && current_device) {
+                texture_save_result = SaveCandidateTextures(current_device, static_cast<uint32_t>(std::max(texture_hit_limit, 1)));
+                ImGui::SetClipboardText(texture_save_result.c_str());
+            }
+            if (!texture_save_result.empty()) {
+                ImGui::TextWrapped("%s", texture_save_result.c_str());
             }
         }
         ImGui::EndChild();
@@ -759,6 +883,7 @@ void GuildWindow::SignalTerminate()
     GW::UI::RemoveKeydownCallback(&key_hook_entry);
     GW::UI::RemoveKeyupCallback(&key_hook_entry);
     RemoveTextureHook();
+    ClearLoggedTextures();
     ToolboxUIPlugin::SignalTerminate();
 }
 
