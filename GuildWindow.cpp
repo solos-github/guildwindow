@@ -48,6 +48,8 @@ namespace {
         return value;
     }
 
+    bool select_members_tab = true;
+    bool was_visible = false;
     bool only_online = false;
     bool show_raw_values = false;
     int sort_mode = static_cast<int>(SortMode::ByRank);
@@ -395,6 +397,10 @@ namespace {
         ImGui::SetNextItemWidth(120.0f);
         ImGui::Combo("##sort", &sort_mode, "Nach Rang\0Name A-Z\0Online zuerst\0");
 
+        if (ImGui::Button("Zur Gildenhalle")) {
+            GW::GameThread::Enqueue([] { GW::GuildMgr::TravelGH(); });
+        }
+        ImGui::SameLine();
         if (ImGui::SmallButton("Rohdaten kopieren")) {
             std::string dump;
             for (const auto& row : all_rows) {
@@ -506,11 +512,12 @@ namespace {
         if (!context.guilds.valid() || context.guilds.size() == 0) {
             ImGui::TextDisabled("Keine B\xC3\xBCndnisdaten vorhanden.");
         }
-        else if (ImGui::BeginTable("alliance_table", 4, ImGuiTableFlags_RowBg)) {
+        else if (ImGui::BeginTable("alliance_table", 5, ImGuiTableFlags_RowBg)) {
             ImGui::TableSetupColumn("Gilde");
             ImGui::TableSetupColumn("Fraktion");
             ImGui::TableSetupColumn("Wertung");
             ImGui::TableSetupColumn("B\xC3\xBCndnispunkte");
+            ImGui::TableSetupColumn("Gildenhalle");
             ImGui::TableHeadersRow();
             const auto own_name = PluginUtils::WStringToString(own_guild.name);
             for (uint32_t i = 0; i < context.guilds.size(); ++i) {
@@ -529,6 +536,13 @@ namespace {
                 ImGui::Text("%u", entry->rating);
                 ImGui::TableNextColumn();
                 ImGui::TextUnformatted(FormatPoints(entry->faction_point).c_str());
+                ImGui::TableNextColumn();
+                ImGui::PushID(static_cast<int>(i));
+                if (ImGui::SmallButton("Reisen")) {
+                    const auto key = entry->key;
+                    GW::GameThread::Enqueue([key] { GW::GuildMgr::TravelGH(key); });
+                }
+                ImGui::PopID();
             }
             ImGui::EndTable();
         }
@@ -557,10 +571,6 @@ namespace {
             const auto author = PluginUtils::WStringToString(context.announcement_author);
             ImGui::TextWrapped("%s", announcement.c_str());
             ImGui::TextDisabled("- %s", author.c_str());
-        }
-        ImGui::Separator();
-        if (ImGui::Button("Zur Gildenhalle")) {
-            GW::GameThread::Enqueue([] { GW::GuildMgr::TravelGH(); });
         }
         ImGui::EndChild();
     }
@@ -618,7 +628,12 @@ void GuildWindow::DrawSettings()
 void GuildWindow::Draw(IDirect3DDevice9*)
 {
     if (!*GetVisiblePtr()) {
+        was_visible = false;
         return;
+    }
+    if (!was_visible) {
+        select_members_tab = true;
+        was_visible = true;
     }
     if (GW::Map::GetInstanceType() == GW::Constants::InstanceType::Loading) {
         return;
@@ -682,7 +697,9 @@ void GuildWindow::Draw(IDirect3DDevice9*)
     ImGui::Separator();
 
     if (ImGui::BeginTabBar("guild_tabs")) {
-        if (ImGui::BeginTabItem("Mitglieder")) {
+        const auto members_flags = select_members_tab ? ImGuiTabItemFlags_SetSelected : ImGuiTabItemFlags_None;
+        select_members_tab = false;
+        if (ImGui::BeginTabItem("Mitglieder", nullptr, members_flags)) {
             DrawMembersTab(rows);
             ImGui::EndTabItem();
         }
@@ -692,12 +709,12 @@ void GuildWindow::Draw(IDirect3DDevice9*)
             DrawInvitedTab(invited_rows);
             ImGui::EndTabItem();
         }
-        if (ImGui::BeginTabItem("B\xC3\xBCndnis")) {
-            DrawAllianceTab(*guild, *context);
+        if (ImGui::BeginTabItem("Gildeninfos")) {
+            DrawInfoTab(*guild, *context);
             ImGui::EndTabItem();
         }
-        if (ImGui::BeginTabItem("Gilde")) {
-            DrawInfoTab(*guild, *context);
+        if (ImGui::BeginTabItem("B\xC3\xBCndnis")) {
+            DrawAllianceTab(*guild, *context);
             ImGui::EndTabItem();
         }
         ImGui::EndTabBar();
