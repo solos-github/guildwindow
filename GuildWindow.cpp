@@ -1031,12 +1031,21 @@ namespace {
             }
             ImGui::EndPopup();
         }
-        ImGui::SameLine(start_x + width - actions_width);
         const auto status_text = row.online ? std::string("Online") : FormatAgo(row.unknown_100);
+        char raw_text[64] = {};
+        if (show_raw_values) {
+            std::snprintf(raw_text, sizeof(raw_text), "t=%u s=%u o=%u", row.member_type, row.status, row.minutes);
+        }
+        auto status_x = start_x + width - actions_width;
+        if (show_raw_values) {
+            const auto spacing = ImGui::GetStyle().ItemSpacing.x;
+            status_x = start_x + width - 150.0f - spacing * 2.0f - ImGui::CalcTextSize(status_text.c_str()).x - spacing - ImGui::CalcTextSize(raw_text).x;
+        }
+        ImGui::SameLine(status_x);
         ImGui::TextColored(row.online ? online_color : offline_color, "%s", status_text.c_str());
         if (show_raw_values) {
             ImGui::SameLine();
-            ImGui::TextDisabled("t=%u s=%u o=%u", row.member_type, row.status, row.minutes);
+            ImGui::TextDisabled("%s", raw_text);
         }
         ImGui::SameLine(start_x + width - 150.0f);
         if (ImGui::SmallButton("Fl\xC3\xBCstern")) {
@@ -1089,15 +1098,40 @@ namespace {
         ImGui::TextDisabled("Nur Offiziere und Gildenanf\xC3\xBChrer d\xC3\xBCrfen Gildeneinladungen verschicken.");
     }
 
-    void DrawMembersTab(const std::vector<MemberRow>& all_rows)
+    bool members_tab_active = true;
+
+    void DrawHeaderControls(const std::vector<MemberRow>& all_rows, const float top_y, const float right_edge)
     {
-        const auto right_edge = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x;
-        if (ImGui::Button("Zur Gildenhalle")) {
+        const auto& style = ImGui::GetStyle();
+        const auto search_width = 150.0f;
+        const auto sort_width = 120.0f;
+        const auto checkbox_width = ImGui::GetFrameHeight() + style.ItemInnerSpacing.x + ImGui::CalcTextSize("Nur online").x;
+        const auto row_one_width = search_width + checkbox_width + sort_width + style.ItemSpacing.x * 2.0f;
+        const auto hall_label = "Zur Gildenhalle";
+        const auto raw_label = "Rohdaten kopieren";
+        auto row_two_width = ImGui::CalcTextSize(hall_label).x + style.FramePadding.x * 2.0f;
+        if (show_raw_values) {
+            row_two_width += style.ItemSpacing.x + ImGui::CalcTextSize(raw_label).x + style.FramePadding.x * 2.0f;
+        }
+        auto y = top_y;
+        if (members_tab_active) {
+            ImGui::SetCursorPos(ImVec2(right_edge - row_one_width, y));
+            ImGui::SetNextItemWidth(search_width);
+            ImGui::InputTextWithHint("##search", "Mitglied suchen ...", search_buffer, sizeof(search_buffer));
+            ImGui::SameLine();
+            ImGui::Checkbox("Nur online", &only_online);
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(sort_width);
+            ImGui::Combo("##sort", &sort_mode, "Nach Rang\0Name A-Z\0Online zuerst\0");
+            y = ImGui::GetCursorPosY();
+        }
+        ImGui::SetCursorPos(ImVec2(right_edge - row_two_width, y));
+        if (ImGui::Button(hall_label)) {
             GW::GameThread::Enqueue([] { GW::GuildMgr::TravelGH(); });
         }
         if (show_raw_values) {
             ImGui::SameLine();
-            if (ImGui::SmallButton("Rohdaten kopieren")) {
+            if (ImGui::SmallButton(raw_label)) {
                 std::string dump;
                 for (const auto& row : all_rows) {
                     char line[512];
@@ -1108,21 +1142,10 @@ namespace {
                 ImGui::SetClipboardText(dump.c_str());
             }
         }
-        const auto& style = ImGui::GetStyle();
-        const auto search_width = 160.0f;
-        const auto sort_width = 120.0f;
-        const auto checkbox_width = ImGui::GetFrameHeight() + style.ItemInnerSpacing.x + ImGui::CalcTextSize("Nur online").x;
-        const auto block_width = search_width + checkbox_width + sort_width + style.ItemSpacing.x * 2.0f;
-        ImGui::SameLine();
-        ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(), right_edge - block_width));
-        ImGui::SetNextItemWidth(search_width);
-        ImGui::InputTextWithHint("##search", "Mitglied suchen ...", search_buffer, sizeof(search_buffer));
-        ImGui::SameLine();
-        ImGui::Checkbox("Nur online", &only_online);
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(sort_width);
-        ImGui::Combo("##sort", &sort_mode, "Nach Rang\0Name A-Z\0Online zuerst\0");
+    }
 
+    void DrawMembersTab(const std::vector<MemberRow>& all_rows)
+    {
         const auto needle = ToLowerUtf8(search_buffer);
         std::vector<const MemberRow*> rows;
         for (const auto& row : all_rows) {
@@ -1432,6 +1455,8 @@ void GuildWindow::Draw(IDirect3DDevice9* device)
     const auto name = PluginUtils::WStringToString(guild->name);
     const auto tag = PluginUtils::WStringToString(guild->tag);
     const auto title = name + " [" + tag + "]";
+    const auto header_top_y = ImGui::GetCursorPosY();
+    const auto header_right_edge = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x;
     if (const auto cape_texture = GetCapeTexture(device, *guild)) {
         DrawCapeTexture(cape_texture);
     }
@@ -1453,6 +1478,9 @@ void GuildWindow::Draw(IDirect3DDevice9* device)
     std::snprintf(rank_text, sizeof(rank_text), "Rang %u \xC2\xB7 Wertung %s", guild->rank, FormatPoints(guild->rating).c_str());
     Chip(rank_text, chip_neutral_color);
     ImGui::EndGroup();
+    const auto header_bottom_y = ImGui::GetCursorPosY();
+    DrawHeaderControls(rows, header_top_y, header_right_edge);
+    ImGui::SetCursorPosY(std::max(header_bottom_y, ImGui::GetCursorPosY()));
     ImGui::Separator();
 
     if (ImGui::BeginTable("guild_stats", 4)) {
@@ -1478,7 +1506,9 @@ void GuildWindow::Draw(IDirect3DDevice9* device)
     if (ImGui::BeginTabBar("guild_tabs")) {
         const auto members_flags = select_members_tab ? ImGuiTabItemFlags_SetSelected : ImGuiTabItemFlags_None;
         select_members_tab = false;
+        members_tab_active = false;
         if (ImGui::BeginTabItem("Mitglieder", nullptr, members_flags)) {
+            members_tab_active = true;
             DrawMembersTab(rows);
             ImGui::EndTabItem();
         }
