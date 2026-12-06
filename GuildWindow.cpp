@@ -130,6 +130,19 @@ namespace {
         ImGui::TextDisabled("%s", label);
     }
 
+    std::string FormatAgo(const uint32_t minutes)
+    {
+        if (minutes < 60) {
+            return "< 1 Stunde";
+        }
+        if (minutes < 1440) {
+            const auto hours = minutes / 60;
+            return hours == 1 ? "1 Stunde" : std::to_string(hours) + " Stunden";
+        }
+        const auto days = minutes / 1440;
+        return days == 1 ? "1 Tag" : std::to_string(days) + " Tage";
+    }
+
     ImU32 CapeColor(const uint32_t value)
     {
         const auto hue = static_cast<float>((value >> 4) & 0xF);
@@ -186,6 +199,11 @@ namespace {
         ImGui::TextDisabled("Status");
         ImGui::SameLine();
         ImGui::TextColored(row.online ? online_color : offline_color, row.invited ? "Eingeladen" : (row.online ? "Online" : "Offline"));
+        if (!row.invited && !row.online) {
+            ImGui::TextDisabled("Zuletzt online");
+            ImGui::SameLine();
+            ImGui::TextUnformatted(FormatAgo(row.unknown_100).c_str());
+        }
         if (show_raw_values) {
             ImGui::TextDisabled("u100=%u min=%u join=%u", row.unknown_100, row.minutes, row.join_date);
         }
@@ -274,7 +292,8 @@ namespace {
             ImGui::EndPopup();
         }
         ImGui::SameLine(start_x + width - actions_width);
-        ImGui::TextColored(row.online ? online_color : offline_color, row.online ? "Online" : "Offline");
+        const auto status_text = row.online ? std::string("Online") : FormatAgo(row.unknown_100);
+        ImGui::TextColored(row.online ? online_color : offline_color, "%s", status_text.c_str());
         if (show_raw_values) {
             ImGui::SameLine();
             ImGui::TextDisabled("t=%u s=%u o=%u", row.member_type, row.status, row.minutes);
