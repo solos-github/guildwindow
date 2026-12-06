@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -18,13 +19,14 @@
 #include "PluginUtils.h"
 
 namespace {
-    enum class SortMode : int { ByOnline, ByName, ByRank };
+    enum class SortMode : int { ByRank, ByName, ByOnline };
 
     struct MemberRow {
         const GW::GuildPlayer* player = nullptr;
         std::string name;
         std::wstring wide_name;
         bool online = false;
+        bool invited = false;
         uint32_t member_type = 0;
         uint32_t status = 0;
         uint32_t minutes = 0;
@@ -45,7 +47,7 @@ namespace {
 
     bool only_online = false;
     bool show_raw_values = false;
-    int sort_mode = static_cast<int>(SortMode::ByOnline);
+    int sort_mode = static_cast<int>(SortMode::ByRank);
     char search_buffer[64] = {};
 
     const ImVec4 online_color(0.71f, 0.80f, 0.60f, 1.0f);
@@ -151,7 +153,8 @@ namespace {
             row.join_date = ReadField(player, offset_join_date);
             row.status = ReadField(player, offset_status);
             row.member_type = ReadField(player, offset_member_type);
-            row.online = row.status != 0;
+            row.invited = row.status == 1;
+            row.online = row.member_type == 1 && !row.invited;
             rows.push_back(std::move(row));
         }
         return rows;
@@ -220,6 +223,43 @@ namespace {
         ImGui::PopID();
     }
 
+    std::string RankLabel(const uint32_t status)
+    {
+        switch (status) {
+            case 5: return "Anf\xC3\xBChrer";
+            case 4: return "Offiziere";
+            case 3: return "Mitglieder";
+            default: return "Rang " + std::to_string(status);
+        }
+    }
+
+    void DrawInvitedTab(const std::vector<MemberRow>& invited)
+    {
+        ImGui::BeginChild("invited_list", ImVec2(0, 0), false);
+        if (invited.empty()) {
+            ImGui::TextDisabled("Keine offenen Einladungen.");
+        }
+        int id = 0;
+        for (const auto& row : invited) {
+            ImGui::PushID(id++);
+            const auto dot_pos = ImGui::GetCursorScreenPos();
+            const auto start_x = ImGui::GetCursorPosX();
+            const auto width = ImGui::GetContentRegionAvail().x;
+            ImGui::GetWindowDrawList()->AddCircleFilled(ImVec2(dot_pos.x + 6.0f, dot_pos.y + ImGui::GetTextLineHeight() * 0.5f), 4.0f, ImGui::ColorConvertFloat4ToU32(offline_color));
+            ImGui::SetCursorPosX(start_x + 18.0f);
+            ImGui::TextColored(offline_color, "%s", row.name.c_str());
+            ImGui::SameLine(start_x + width - 240.0f);
+            ImGui::TextDisabled("eingeladen");
+            ImGui::SameLine(start_x + width - 150.0f);
+            if (ImGui::SmallButton("Fl\xC3\xBCstern")) {
+                WhisperTo(row.wide_name);
+            }
+            ImGui::PopID();
+        }
+        ImGui::EndChild();
+        ImGui::TextDisabled("Nur Offiziere und Gildenanf\xC3\xBChrer d\xC3\xBCrfen Gildeneinladungen verschicken.");
+    }
+
     void DrawMembersTab(const std::vector<MemberRow>& all_rows)
     {
         ImGui::SetNextItemWidth(180.0f);
@@ -228,7 +268,7 @@ namespace {
         ImGui::Checkbox("Nur online", &only_online);
         ImGui::SameLine();
         ImGui::SetNextItemWidth(120.0f);
-        ImGui::Combo("##sort", &sort_mode, "Online zuerst\0Name A-Z\0Rang-Typ (experimentell)\0");
+        ImGui::Combo("##sort", &sort_mode, "Nach Rang\0Name A-Z\0Online zuerst\0");
 
         if (ImGui::SmallButton("Rohdaten kopieren")) {
             std::string dump;
@@ -260,28 +300,28 @@ namespace {
         else if (sort_mode == static_cast<int>(SortMode::ByRank)) {
             std::vector<uint32_t> types;
             for (const auto row : rows) {
-                types.push_back(row->member_type);
+                types.push_back(row->status);
             }
-            std::ranges::sort(types);
+            std::ranges::sort(types, std::greater<uint32_t>());
             types.erase(std::ranges::unique(types).begin(), types.end());
             int id = 0;
             for (const auto type : types) {
                 size_t total = 0;
                 size_t online = 0;
                 for (const auto& row : all_rows) {
-                    if (row.member_type == type) {
+                    if (row.status == type) {
                         ++total;
                         online += row.online ? 1 : 0;
                     }
                 }
                 char header[64];
-                std::snprintf(header, sizeof(header), "Rang-Typ %u  (%zu / %zu online)###type_%u", type, online, total, type);
+                std::snprintf(header, sizeof(header), "%s  (%zu / %zu online)###type_%u", RankLabel(type).c_str(), online, total, type);
                 if (!ImGui::CollapsingHeader(header, ImGuiTreeNodeFlags_DefaultOpen)) {
                     continue;
                 }
                 std::vector<const MemberRow*> group;
                 for (const auto row : rows) {
-                    if (row->member_type == type) {
+                    if (row->status == type) {
                         group.push_back(row);
                     }
                 }
@@ -406,7 +446,12 @@ void GuildWindow::Draw(IDirect3DDevice9*)
         return;
     }
 
-    const auto rows = CollectRows(context->player_roster);
+    const auto roster_rows = CollectRows(context->player_roster);
+    std::vector<MemberRow> rows;
+    std::vector<MemberRow> invited_rows;
+    for (const auto& row : roster_rows) {
+        (row.invited ? invited_rows : rows).push_back(row);
+    }
     const auto online_count = static_cast<size_t>(std::ranges::count_if(rows, [](const MemberRow& row) { return row.online; }));
 
     const auto name = PluginUtils::WStringToString(guild->name);
@@ -420,16 +465,20 @@ void GuildWindow::Draw(IDirect3DDevice9*)
     Chip(rank_text, chip_neutral_color);
     ImGui::Separator();
 
-    if (ImGui::BeginTable("guild_stats", 3)) {
+    if (ImGui::BeginTable("guild_stats", 4)) {
         char online_text[16];
         char members_text[16];
         std::snprintf(online_text, sizeof(online_text), "%zu", online_count);
         std::snprintf(members_text, sizeof(members_text), "%zu", rows.size());
+        char invited_text[16];
+        std::snprintf(invited_text, sizeof(invited_text), "%zu", invited_rows.size());
         const auto points_text = FormatPoints(guild->faction_point);
         ImGui::TableNextColumn();
         DrawStat(online_text, "ONLINE", online_color);
         ImGui::TableNextColumn();
         DrawStat(members_text, "MITGLIEDER", ImVec4(0.92f, 0.93f, 0.94f, 1.0f));
+        ImGui::TableNextColumn();
+        DrawStat(invited_text, "EINLADUNGEN", ImVec4(0.92f, 0.93f, 0.94f, 1.0f));
         ImGui::TableNextColumn();
         DrawStat(points_text.c_str(), "B\xC3\x9CNDNISPUNKTE", ImVec4(0.92f, 0.93f, 0.94f, 1.0f));
         ImGui::EndTable();
@@ -439,6 +488,12 @@ void GuildWindow::Draw(IDirect3DDevice9*)
     if (ImGui::BeginTabBar("guild_tabs")) {
         if (ImGui::BeginTabItem("Mitglieder")) {
             DrawMembersTab(rows);
+            ImGui::EndTabItem();
+        }
+        char invited_label[32];
+        std::snprintf(invited_label, sizeof(invited_label), "Einladungen (%zu)###invited_tab", invited_rows.size());
+        if (ImGui::BeginTabItem(invited_label)) {
+            DrawInvitedTab(invited_rows);
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem("Gilde")) {
