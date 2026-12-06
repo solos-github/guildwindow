@@ -7,10 +7,13 @@
 #include <cstring>
 #include <filesystem>
 #include <functional>
+#include <mutex>
+#include <thread>
 #include <string>
 #include <vector>
 
 #include <d3d9.h>
+#include <shlobj.h>
 
 #include <GWCA/Constants/Constants.h>
 #include <GWCA/Context/GuildContext.h>
@@ -127,6 +130,7 @@ namespace {
     IDirect3DDevice9* current_device = nullptr;
     std::string texture_save_result;
     int texture_hit_limit = 2500;
+    std::filesystem::path settings_directory;
 
     HRESULT __stdcall HookedSetTexture(IDirect3DDevice9* device, const DWORD stage, IDirect3DBaseTexture9* texture)
     {
@@ -264,11 +268,77 @@ namespace {
         return saved;
     }
 
-    std::string SaveCandidateTextures(IDirect3DDevice9* device, const uint32_t hit_limit)
+
+    char save_directory_buffer[512] = {};
+    std::atomic<bool> folder_dialog_open{false};
+    std::mutex picked_folder_mutex;
+    std::string picked_folder;
+
+    std::filesystem::path Utf8ToPath(const char* text)
     {
+        const auto length = MultiByteToWideChar(CP_UTF8, 0, text, -1, nullptr, 0);
+        if (length <= 1) {
+            return {};
+        }
+        std::wstring wide(static_cast<size_t>(length), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, text, -1, wide.data(), length);
+        wide.resize(static_cast<size_t>(length) - 1);
+        return std::filesystem::path(wide);
+    }
+
+    std::string WideToUtf8(const wchar_t* text)
+    {
+        const auto length = WideCharToMultiByte(CP_UTF8, 0, text, -1, nullptr, 0, nullptr, nullptr);
+        if (length <= 1) {
+            return {};
+        }
+        std::string utf8(static_cast<size_t>(length), '\0');
+        WideCharToMultiByte(CP_UTF8, 0, text, -1, utf8.data(), length, nullptr, nullptr);
+        utf8.resize(static_cast<size_t>(length) - 1);
+        return utf8;
+    }
+
+    void StartFolderDialog()
+    {
+        if (folder_dialog_open.exchange(true)) {
+            return;
+        }
+        std::thread([] {
+            const auto init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+            BROWSEINFOW info{};
+            info.lpszTitle = L"Speicherort f\u00FCr Texturen w\u00E4hlen";
+            info.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+            if (const auto list = SHBrowseForFolderW(&info)) {
+                wchar_t path[MAX_PATH] = {};
+                if (SHGetPathFromIDListW(list, path)) {
+                    const std::lock_guard lock(picked_folder_mutex);
+                    picked_folder = WideToUtf8(path);
+                }
+                CoTaskMemFree(list);
+            }
+            if (SUCCEEDED(init)) {
+                CoUninitialize();
+            }
+            folder_dialog_open = false;
+        }).detach();
+    }
+
+    void AppendSaveLog(const std::filesystem::path& log_path, const char* text)
+    {
+        if (FILE* file = nullptr; _wfopen_s(&file, log_path.c_str(), L"ab") == 0 && file) {
+            std::fputs(text, file);
+            std::fclose(file);
+        }
+    }
+
+    std::string SaveCandidateTextures(IDirect3DDevice9* device, const uint32_t hit_limit, const std::filesystem::path& directory)
+    {
+        if (directory.empty()) {
+            return "Kein Speicherort gew\xC3\xA4hlt.";
+        }
         std::error_code error;
-        const auto directory = std::filesystem::temp_directory_path(error) / "GuildWindowTex";
         std::filesystem::create_directories(directory, error);
+        const auto log_path = directory / "log.txt";
         size_t count = 0;
         for (const auto& info : logged_textures) {
             if (info.hits >= hit_limit) {
@@ -277,8 +347,14 @@ namespace {
             const auto texture = const_cast<IDirect3DTexture9*>(static_cast<const IDirect3DTexture9*>(info.pointer));
             char name[96];
             std::snprintf(name, sizeof(name), "tex_%p_%ux%u_fmt%u_hits%u.tga", info.pointer, info.width, info.height, info.format, info.hits);
+            AppendSaveLog(log_path, name);
+            AppendSaveLog(log_path, " ...\n");
             if (SaveTextureToTga(device, texture, directory / name)) {
+                AppendSaveLog(log_path, "ok\n");
                 ++count;
+            }
+            else {
+                AppendSaveLog(log_path, "uebersprungen\n");
             }
         }
         char summary[64];
@@ -846,8 +922,24 @@ namespace {
             ImGui::SameLine();
             ImGui::SetNextItemWidth(100.0f);
             ImGui::InputInt("Zugriffe unter", &texture_hit_limit);
+            {
+                const std::lock_guard lock(picked_folder_mutex);
+                if (!picked_folder.empty()) {
+                    std::snprintf(save_directory_buffer, sizeof(save_directory_buffer), "%s", picked_folder.c_str());
+                    picked_folder.clear();
+                }
+            }
+            if (save_directory_buffer[0] == '\0' && !settings_directory.empty()) {
+                std::snprintf(save_directory_buffer, sizeof(save_directory_buffer), "%s", WideToUtf8((settings_directory / "GuildWindowTex").c_str()).c_str());
+            }
+            ImGui::SetNextItemWidth(-130.0f);
+            ImGui::InputText("##save_directory", save_directory_buffer, sizeof(save_directory_buffer));
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Ordner w\xC3\xA4hlen...")) {
+                StartFolderDialog();
+            }
             if (ImGui::SmallButton("Kandidaten speichern") && current_device) {
-                texture_save_result = SaveCandidateTextures(current_device, static_cast<uint32_t>(std::max(texture_hit_limit, 1)));
+                texture_save_result = SaveCandidateTextures(current_device, static_cast<uint32_t>(std::max(texture_hit_limit, 1)), Utf8ToPath(save_directory_buffer));
                 ImGui::SetClipboardText(texture_save_result.c_str());
             }
             if (!texture_save_result.empty()) {
@@ -890,6 +982,7 @@ void GuildWindow::SignalTerminate()
 void GuildWindow::LoadSettings(const wchar_t* folder)
 {
     ToolboxUIPlugin::LoadSettings(folder);
+    settings_directory = folder;
     LoadSetting("only_online", only_online);
     LoadSetting("show_raw_values", show_raw_values);
     LoadSetting("sort_mode", sort_mode);
