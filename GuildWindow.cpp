@@ -7,19 +7,14 @@
 #include <cstring>
 #include <filesystem>
 #include <functional>
-#include <mutex>
 #include <map>
 #include <set>
-#include <thread>
 #include <unordered_map>
 #include <string>
 #include <vector>
 
 #include <d3d9.h>
-#include <shlobj.h>
 
-#pragma comment(lib, "shell32.lib")
-#pragma comment(lib, "ole32.lib")
 
 #include <GWCA/Constants/Constants.h>
 #include <GWCA/Context/GuildContext.h>
@@ -64,78 +59,11 @@ namespace {
     bool select_members_tab = true;
     bool was_visible = false;
     bool only_online = false;
-    bool show_raw_values = false;
-
-    std::string frame_dump;
-    std::atomic<bool> frame_dump_ready{false};
-    int frame_dump_root = 0;
-
-    bool IsDescendantOf(GW::UI::Frame* frame, const uint32_t root_id)
-    {
-        auto current = frame;
-        for (int depth = 0; current && depth < 32; ++depth) {
-            if (current->frame_id == root_id) {
-                return true;
-            }
-            const auto parent = current->relation.parent;
-            current = parent ? parent->GetFrame() : nullptr;
-        }
-        return false;
-    }
-
-    void CollectFrameDump(const uint32_t root_id)
-    {
-        std::string result;
-        const auto root_frame = GW::UI::GetRootFrame();
-        const auto root_frame_id = root_frame ? root_frame->frame_id : 0u;
-        for (uint32_t id = 0; id < 8000; ++id) {
-            const auto frame = GW::UI::GetFrameById(id);
-            if (!frame) {
-                continue;
-            }
-            const auto parent = frame->relation.parent ? frame->relation.parent->GetFrame() : nullptr;
-            const auto parent_id = parent ? parent->frame_id : 0u;
-            const auto top_left = frame->position.GetTopLeftOnScreen(frame);
-            const auto size = frame->position.GetSizeOnScreen(frame);
-            if (root_id == UINT32_MAX) {
-                if (frame->visibility_flags == 0 || size.x <= 0.0f || size.y <= 0.0f || size.x >= 2000.0f) {
-                    continue;
-                }
-            }
-            else if (root_id == 0 ? parent_id != root_frame_id : !IsDescendantOf(frame, root_id)) {
-                continue;
-            }
-            char line[256];
-            std::snprintf(line, sizeof(line), "id=%u parent=%u offset=%u type=%u tmpl=%u vis=0x%X state=0x%X pos=%.0f,%.0f size=%.0fx%.0f\n",
-                frame->frame_id, parent_id, frame->child_offset_id, frame->type, frame->template_type, frame->visibility_flags, frame->frame_state,
-                top_left.x, top_left.y, size.x, size.y);
-            result += line;
-        }
-        char header[64];
-        std::snprintf(header, sizeof(header), "root=%u lines=%zu\n", root_id, static_cast<size_t>(std::ranges::count(result, '\n')));
-        frame_dump = header + result;
-        frame_dump_ready = true;
-    }
-
-    struct TextureInfo {
-        const void* pointer;
-        uint32_t width;
-        uint32_t height;
-        uint32_t format;
-        uint32_t usage;
-        uint32_t pool;
-        uint32_t hits;
-    };
 
     constexpr size_t set_texture_slot = 65;
     using SetTextureFn = HRESULT(__stdcall*)(IDirect3DDevice9*, DWORD, IDirect3DBaseTexture9*);
     SetTextureFn original_set_texture = nullptr;
     void** patched_slot = nullptr;
-    bool texture_logging = false;
-    std::vector<TextureInfo> logged_textures;
-    IDirect3DDevice9* current_device = nullptr;
-    std::string texture_save_result;
-    int texture_hit_limit = 2500;
     std::filesystem::path settings_directory;
 
     struct CapeSeen {
@@ -170,16 +98,6 @@ namespace {
             if (SUCCEEDED(static_cast<IDirect3DTexture9*>(texture)->GetLevelDesc(0, &desc))) {
                 if (desc.Width == 256 && desc.Height == 128 && desc.Format == D3DFMT_DXT5 && desc.Pool == D3DPOOL_MANAGED) {
                     TrackCapeTexture(texture);
-                }
-                if (texture_logging && desc.Width >= 64 && desc.Height >= 64) {
-                    const auto found = std::ranges::find_if(logged_textures, [texture](const TextureInfo& info) { return info.pointer == texture; });
-                    if (found != logged_textures.end()) {
-                        ++found->hits;
-                    }
-                    else if (logged_textures.size() < 4000) {
-                        texture->AddRef();
-                        logged_textures.push_back({texture, desc.Width, desc.Height, static_cast<uint32_t>(desc.Format), desc.Usage, static_cast<uint32_t>(desc.Pool), 1});
-                    }
                 }
             }
         }
@@ -216,35 +134,6 @@ namespace {
         patched_slot = nullptr;
     }
 
-
-    void ClearLoggedTextures()
-    {
-        for (const auto& info : logged_textures) {
-            const_cast<IDirect3DTexture9*>(static_cast<const IDirect3DTexture9*>(info.pointer))->Release();
-        }
-        logged_textures.clear();
-    }
-
-    uint32_t ConvertPixel(const uint8_t* source, const uint32_t format)
-    {
-        if (format == D3DFMT_A4R4G4B4) {
-            const auto value = static_cast<uint32_t>(source[0]) | (static_cast<uint32_t>(source[1]) << 8);
-            const auto a = ((value >> 12) & 0xF) * 17;
-            const auto r = ((value >> 8) & 0xF) * 17;
-            const auto g = ((value >> 4) & 0xF) * 17;
-            const auto b = (value & 0xF) * 17;
-            return (a << 24) | (r << 16) | (g << 8) | b;
-        }
-        uint32_t value = 0;
-        std::memcpy(&value, source, sizeof(value));
-        return format == D3DFMT_X8R8G8B8 ? (value | 0xFF000000u) : value;
-    }
-
-
-    bool IsDxtFormat(const uint32_t format)
-    {
-        return format == D3DFMT_DXT1 || format == D3DFMT_DXT3 || format == D3DFMT_DXT5;
-    }
 
     uint32_t PackColor(const uint32_t a, const uint32_t r, const uint32_t g, const uint32_t b)
     {
@@ -319,197 +208,6 @@ namespace {
         }
     }
 
-    bool SaveTextureToTga(IDirect3DDevice9* device, IDirect3DTexture9* texture, const std::filesystem::path& path)
-    {
-        D3DSURFACE_DESC desc{};
-        if (FAILED(texture->GetLevelDesc(0, &desc))) {
-            return false;
-        }
-        const auto compressed = IsDxtFormat(desc.Format);
-        if (!compressed && desc.Format != D3DFMT_A8R8G8B8 && desc.Format != D3DFMT_X8R8G8B8 && desc.Format != D3DFMT_A4R4G4B4) {
-            return false;
-        }
-        if (compressed && desc.Pool == D3DPOOL_DEFAULT) {
-            return false;
-        }
-        IDirect3DSurface9* level = nullptr;
-        if (FAILED(texture->GetSurfaceLevel(0, &level))) {
-            return false;
-        }
-        IDirect3DSurface9* readable = nullptr;
-        bool owns_readable = false;
-        if (desc.Pool == D3DPOOL_DEFAULT) {
-            if (FAILED(device->CreateOffscreenPlainSurface(desc.Width, desc.Height, desc.Format, D3DPOOL_SYSTEMMEM, &readable, nullptr))) {
-                level->Release();
-                return false;
-            }
-            owns_readable = true;
-            if (FAILED(device->GetRenderTargetData(level, readable))) {
-                readable->Release();
-                level->Release();
-                return false;
-            }
-        }
-        else {
-            readable = level;
-        }
-        D3DLOCKED_RECT locked{};
-        bool saved = false;
-        if (SUCCEEDED(readable->LockRect(&locked, nullptr, D3DLOCK_READONLY))) {
-            std::vector<uint32_t> pixels(static_cast<size_t>(desc.Width) * desc.Height);
-            const auto bytes_per_pixel = desc.Format == D3DFMT_A4R4G4B4 ? 2u : 4u;
-            if (compressed) {
-                const auto block_size = desc.Format == D3DFMT_DXT1 ? 8u : 16u;
-                for (UINT block_y = 0; block_y * 4 < desc.Height; ++block_y) {
-                    for (UINT block_x = 0; block_x * 4 < desc.Width; ++block_x) {
-                        uint32_t decoded[16];
-                        const auto block = static_cast<const uint8_t*>(locked.pBits) + static_cast<size_t>(block_y) * locked.Pitch + static_cast<size_t>(block_x) * block_size;
-                        DecodeDxtBlock(block, desc.Format, decoded);
-                        for (UINT i = 0; i < 16; ++i) {
-                            const auto x = block_x * 4 + i % 4;
-                            const auto y = block_y * 4 + i / 4;
-                            if (x < desc.Width && y < desc.Height) {
-                                pixels[static_cast<size_t>(y) * desc.Width + x] = decoded[i];
-                            }
-                        }
-                    }
-                }
-            }
-            else {
-                for (UINT y = 0; y < desc.Height; ++y) {
-                    const auto row = static_cast<const uint8_t*>(locked.pBits) + static_cast<size_t>(y) * locked.Pitch;
-                    for (UINT x = 0; x < desc.Width; ++x) {
-                        pixels[static_cast<size_t>(y) * desc.Width + x] = ConvertPixel(row + static_cast<size_t>(x) * bytes_per_pixel, desc.Format);
-                    }
-                }
-            }
-            readable->UnlockRect();
-            uint8_t header[18] = {};
-            header[2] = 2;
-            header[12] = static_cast<uint8_t>(desc.Width & 0xFF);
-            header[13] = static_cast<uint8_t>(desc.Width >> 8);
-            header[14] = static_cast<uint8_t>(desc.Height & 0xFF);
-            header[15] = static_cast<uint8_t>(desc.Height >> 8);
-            header[16] = 32;
-            header[17] = 0x28;
-            if (FILE* file = nullptr; _wfopen_s(&file, path.c_str(), L"wb") == 0 && file) {
-                std::fwrite(header, 1, sizeof(header), file);
-                std::fwrite(pixels.data(), sizeof(uint32_t), pixels.size(), file);
-                std::fclose(file);
-                saved = true;
-            }
-        }
-        if (owns_readable) {
-            readable->Release();
-        }
-        level->Release();
-        return saved;
-    }
-
-
-    char save_directory_buffer[512] = {};
-    std::atomic<bool> folder_dialog_open{false};
-    std::mutex picked_folder_mutex;
-    std::string picked_folder;
-
-    std::filesystem::path Utf8ToPath(const char* text)
-    {
-        const auto length = MultiByteToWideChar(CP_UTF8, 0, text, -1, nullptr, 0);
-        if (length <= 1) {
-            return {};
-        }
-        std::wstring wide(static_cast<size_t>(length), L'\0');
-        MultiByteToWideChar(CP_UTF8, 0, text, -1, wide.data(), length);
-        wide.resize(static_cast<size_t>(length) - 1);
-        return std::filesystem::path(wide);
-    }
-
-    std::string WideToUtf8(const wchar_t* text)
-    {
-        const auto length = WideCharToMultiByte(CP_UTF8, 0, text, -1, nullptr, 0, nullptr, nullptr);
-        if (length <= 1) {
-            return {};
-        }
-        std::string utf8(static_cast<size_t>(length), '\0');
-        WideCharToMultiByte(CP_UTF8, 0, text, -1, utf8.data(), length, nullptr, nullptr);
-        utf8.resize(static_cast<size_t>(length) - 1);
-        return utf8;
-    }
-
-    void StartFolderDialog()
-    {
-        if (folder_dialog_open.exchange(true)) {
-            return;
-        }
-        std::thread([] {
-            const auto init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-            BROWSEINFOW info{};
-            info.lpszTitle = L"Speicherort f\u00FCr Texturen w\u00E4hlen";
-            info.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
-            if (const auto list = SHBrowseForFolderW(&info)) {
-                wchar_t path[MAX_PATH] = {};
-                if (SHGetPathFromIDListW(list, path)) {
-                    const std::lock_guard lock(picked_folder_mutex);
-                    picked_folder = WideToUtf8(path);
-                }
-                CoTaskMemFree(list);
-            }
-            if (SUCCEEDED(init)) {
-                CoUninitialize();
-            }
-            folder_dialog_open = false;
-        }).detach();
-    }
-
-    void AppendSaveLog(const std::filesystem::path& log_path, const char* text)
-    {
-        if (FILE* file = nullptr; _wfopen_s(&file, log_path.c_str(), L"ab") == 0 && file) {
-            std::fputs(text, file);
-            std::fclose(file);
-        }
-    }
-
-    std::string SaveCandidateTextures(IDirect3DDevice9* device, const uint32_t hit_limit, const std::filesystem::path& directory)
-    {
-        if (directory.empty()) {
-            return "Kein Speicherort gew\xC3\xA4hlt.";
-        }
-        std::error_code error;
-        std::filesystem::create_directories(directory, error);
-        const auto log_path = directory / "log.txt";
-        size_t count = 0;
-        for (const auto& info : logged_textures) {
-            if (info.hits >= hit_limit) {
-                continue;
-            }
-            const auto texture = const_cast<IDirect3DTexture9*>(static_cast<const IDirect3DTexture9*>(info.pointer));
-            char name[96];
-            std::snprintf(name, sizeof(name), "tex_%p_%ux%u_fmt%u_hits%u.tga", info.pointer, info.width, info.height, info.format, info.hits);
-            AppendSaveLog(log_path, name);
-            AppendSaveLog(log_path, " ...\n");
-            if (SaveTextureToTga(device, texture, directory / name)) {
-                AppendSaveLog(log_path, "ok\n");
-                ++count;
-            }
-            else {
-                AppendSaveLog(log_path, "uebersprungen\n");
-            }
-        }
-        char summary[64];
-        std::snprintf(summary, sizeof(summary), "%zu Texturen gespeichert in ", count);
-        return summary + directory.string();
-    }
-
-    std::string FormatTextureLog()
-    {
-        std::string text;
-        for (const auto& info : logged_textures) {
-            char line[160];
-            std::snprintf(line, sizeof(line), "%p %ux%u fmt=%u usage=0x%X pool=%u hits=%u\n", info.pointer, info.width, info.height, info.format, info.usage, info.pool, info.hits);
-            text += line;
-        }
-        return text;
-    }
     int sort_mode = static_cast<int>(SortMode::ByRank);
     char search_buffer[64] = {};
 
@@ -974,9 +672,6 @@ namespace {
             ImGui::SameLine();
             ImGui::TextUnformatted(FormatAgo(row.unknown_100).c_str());
         }
-        if (show_raw_values) {
-            ImGui::TextDisabled("u100=%u min=%u join=%u", row.unknown_100, row.minutes, row.join_date);
-        }
         ImGui::EndTooltip();
     }
 
@@ -1062,21 +757,9 @@ namespace {
             ImGui::EndPopup();
         }
         const auto status_text = row.online ? std::string(PresenceText(row)) : FormatAgo(row.unknown_100);
-        char raw_text[64] = {};
-        if (show_raw_values) {
-            std::snprintf(raw_text, sizeof(raw_text), "t=%u s=%u o=%u", row.member_type, row.status, row.minutes);
-        }
-        auto status_x = start_x + width - actions_width;
-        if (show_raw_values) {
-            const auto spacing = ImGui::GetStyle().ItemSpacing.x;
-            status_x = start_x + width - 150.0f - spacing * 2.0f - ImGui::CalcTextSize(status_text.c_str()).x - spacing - ImGui::CalcTextSize(raw_text).x;
-        }
+        const auto status_x = start_x + width - actions_width;
         ImGui::SameLine(status_x);
         ImGui::TextColored(PresenceColor(row), "%s", status_text.c_str());
-        if (show_raw_values) {
-            ImGui::SameLine();
-            ImGui::TextDisabled("%s", raw_text);
-        }
         ImGui::SameLine(start_x + width - 150.0f);
         if (ImGui::SmallButton("Fl\xC3\xBCstern")) {
             WhisperTo(row.wide_name);
@@ -1130,7 +813,7 @@ namespace {
 
     bool members_tab_active = true;
 
-    void DrawHeaderControls(const std::vector<MemberRow>& all_rows, const float top_y, const float right_edge)
+    void DrawHeaderControls(const float top_y, const float right_edge)
     {
         const auto& style = ImGui::GetStyle();
         const auto search_width = 150.0f;
@@ -1138,11 +821,7 @@ namespace {
         const auto checkbox_width = ImGui::GetFrameHeight() + style.ItemInnerSpacing.x + ImGui::CalcTextSize("Nur online").x;
         const auto row_one_width = search_width + checkbox_width + sort_width + style.ItemSpacing.x * 2.0f;
         const auto hall_label = "Zur Gildenhalle";
-        const auto raw_label = "Rohdaten kopieren";
-        auto row_two_width = ImGui::CalcTextSize(hall_label).x + style.FramePadding.x * 2.0f;
-        if (show_raw_values) {
-            row_two_width += style.ItemSpacing.x + ImGui::CalcTextSize(raw_label).x + style.FramePadding.x * 2.0f;
-        }
+        const auto row_two_width = ImGui::CalcTextSize(hall_label).x + style.FramePadding.x * 2.0f;
         auto y = top_y;
         if (members_tab_active) {
             ImGui::SetCursorPos(ImVec2(right_edge - row_one_width, y));
@@ -1158,19 +837,6 @@ namespace {
         ImGui::SetCursorPos(ImVec2(right_edge - row_two_width, y));
         if (ImGui::Button(hall_label)) {
             GW::GameThread::Enqueue([] { GW::GuildMgr::TravelGH(); });
-        }
-        if (show_raw_values) {
-            ImGui::SameLine();
-            if (ImGui::SmallButton(raw_label)) {
-                std::string dump;
-                for (const auto& row : all_rows) {
-                    char line[512];
-                    std::snprintf(line, sizeof(line), "%s|type=%u|status=%u|minutes=%u|join=%u|u100=%u\n",
-                        row.name.c_str(), row.member_type, row.status, row.minutes, row.join_date, row.unknown_100);
-                    dump += line;
-                }
-                ImGui::SetClipboardText(dump.c_str());
-            }
         }
     }
 
@@ -1248,30 +914,6 @@ namespace {
     void DrawAllianceTab(const GW::Guild& own_guild, const GW::GuildContext& context)
     {
         ImGui::BeginChild("alliance_list", ImVec2(0, -FooterHeight()), false);
-        if (show_raw_values && ImGui::SmallButton("Rohdaten kopieren##alliance")) {
-            std::string dump;
-            char line[512];
-            for (uint32_t i = 0; i < context.guilds.size(); ++i) {
-                const auto entry = context.guilds[i];
-                if (!entry) {
-                    continue;
-                }
-                std::snprintf(line, sizeof(line), "guild|%s|%s|index=%u|rank=%u|rating=%u|faction=%u|fp=%u|features=%u\n",
-                    PluginUtils::WStringToString(entry->name).c_str(), PluginUtils::WStringToString(entry->tag).c_str(),
-                    entry->index, entry->rank, entry->rating, entry->faction, entry->faction_point, entry->features);
-                dump += line;
-            }
-            for (uint32_t i = 0; i < context.factions_outpost_guilds.size(); ++i) {
-                const auto& town = context.factions_outpost_guilds[i];
-                std::snprintf(line, sizeof(line), "town|%s|%s|rank=%u|allegiance=%u|faction=%u|map=%u\n",
-                    PluginUtils::WStringToString(town.name).c_str(), PluginUtils::WStringToString(town.tag).c_str(),
-                    town.rank, town.allegiance, town.faction, static_cast<uint32_t>(town.map_id));
-                dump += line;
-            }
-            std::snprintf(line, sizeof(line), "counts|kurzick=%u|luxon=%u|own_index=%u\n", context.kurzick_town_count, context.luxon_town_count, own_guild.index);
-            dump += line;
-            ImGui::SetClipboardText(dump.c_str());
-        }
         ImGui::Separator();
         if (!context.guilds.valid() || context.guilds.size() == 0) {
             ImGui::TextDisabled("Keine B\xC3\xBCndnisdaten vorhanden.");
@@ -1336,52 +978,6 @@ namespace {
             ImGui::TextWrapped("%s", announcement.c_str());
             ImGui::TextDisabled("- %s", author.c_str());
         }
-        if (show_raw_values) {
-            ImGui::Separator();
-            ImGui::SetNextItemWidth(100.0f);
-            ImGui::InputInt("Frame-ID (0 = oberste Ebene, -1 = sichtbare)", &frame_dump_root);
-            if (ImGui::SmallButton("Frame-Baum kopieren")) {
-                const auto root_id = frame_dump_root < 0 ? UINT32_MAX : static_cast<uint32_t>(frame_dump_root);
-                GW::GameThread::Enqueue([root_id] { CollectFrameDump(root_id); });
-            }
-            if (frame_dump_ready.exchange(false)) {
-                ImGui::SetClipboardText(frame_dump.c_str());
-            }
-            if (ImGui::Checkbox("Texturen protokollieren", &texture_logging)) {
-                ClearLoggedTextures();
-            }
-            ImGui::SameLine();
-            ImGui::Text("%zu", logged_textures.size());
-            if (ImGui::SmallButton("Texturen kopieren")) {
-                ImGui::SetClipboardText(FormatTextureLog().c_str());
-            }
-            ImGui::SameLine();
-            ImGui::SetNextItemWidth(100.0f);
-            ImGui::InputInt("Zugriffe unter", &texture_hit_limit);
-            {
-                const std::lock_guard lock(picked_folder_mutex);
-                if (!picked_folder.empty()) {
-                    std::snprintf(save_directory_buffer, sizeof(save_directory_buffer), "%s", picked_folder.c_str());
-                    picked_folder.clear();
-                }
-            }
-            if (save_directory_buffer[0] == '\0' && !settings_directory.empty()) {
-                std::snprintf(save_directory_buffer, sizeof(save_directory_buffer), "%s", WideToUtf8((settings_directory / "GuildWindowTex").c_str()).c_str());
-            }
-            ImGui::SetNextItemWidth(-130.0f);
-            ImGui::InputText("##save_directory", save_directory_buffer, sizeof(save_directory_buffer));
-            ImGui::SameLine();
-            if (ImGui::SmallButton("Ordner w\xC3\xA4hlen...")) {
-                StartFolderDialog();
-            }
-            if (ImGui::SmallButton("Kandidaten speichern") && current_device) {
-                texture_save_result = SaveCandidateTextures(current_device, static_cast<uint32_t>(std::max(texture_hit_limit, 1)), Utf8ToPath(save_directory_buffer));
-                ImGui::SetClipboardText(texture_save_result.c_str());
-            }
-            if (!texture_save_result.empty()) {
-                ImGui::TextWrapped("%s", texture_save_result.c_str());
-            }
-        }
         ImGui::EndChild();
     }
 }
@@ -1411,7 +1007,6 @@ void GuildWindow::SignalTerminate()
     GW::UI::RemoveKeydownCallback(&key_hook_entry);
     GW::UI::RemoveKeyupCallback(&key_hook_entry);
     RemoveTextureHook();
-    ClearLoggedTextures();
     ReleaseCapeTextures();
     ToolboxUIPlugin::SignalTerminate();
 }
@@ -1421,7 +1016,6 @@ void GuildWindow::LoadSettings(const wchar_t* folder)
     ToolboxUIPlugin::LoadSettings(folder);
     settings_directory = folder;
     LoadSetting("only_online", only_online);
-    LoadSetting("show_raw_values", show_raw_values);
     LoadSetting("sort_mode", sort_mode);
     LoadSetting("auto_load_cape", auto_load_cape);
 }
@@ -1429,7 +1023,6 @@ void GuildWindow::LoadSettings(const wchar_t* folder)
 void GuildWindow::SaveSettings(const wchar_t* folder)
 {
     SaveSetting("only_online", only_online);
-    SaveSetting("show_raw_values", show_raw_values);
     SaveSetting("sort_mode", sort_mode);
     SaveSetting("auto_load_cape", auto_load_cape);
     ToolboxUIPlugin::SaveSettings(folder);
@@ -1438,13 +1031,11 @@ void GuildWindow::SaveSettings(const wchar_t* folder)
 void GuildWindow::DrawSettings()
 {
     ToolboxUIPlugin::DrawSettings();
-    ImGui::Checkbox("Rohwerte (Typ/Status/Offline) anzeigen", &show_raw_values);
     ImGui::Checkbox("Wappen automatisch aus dem Spiel laden", &auto_load_cape);
 }
 
 void GuildWindow::Draw(IDirect3DDevice9* device)
 {
-    current_device = device;
     ++frame_counter;
     InstallTextureHook(device);
     ProgressCapeCapture(device);
@@ -1509,7 +1100,7 @@ void GuildWindow::Draw(IDirect3DDevice9* device)
     Chip(rank_text, chip_neutral_color);
     ImGui::EndGroup();
     const auto header_bottom_y = ImGui::GetCursorPosY();
-    DrawHeaderControls(rows, header_top_y, header_right_edge);
+    DrawHeaderControls(header_top_y, header_right_edge);
     ImGui::SetCursorPosY(std::max(header_bottom_y, ImGui::GetCursorPosY()));
     ImGui::Separator();
 
