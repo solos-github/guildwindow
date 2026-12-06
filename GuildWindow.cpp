@@ -144,38 +144,38 @@ namespace {
     }
 
     GW::HookEntry key_hook_entry;
-    bool allow_native_guild_window = false;
+    ULONGLONG allow_native_until = 0;
 
     float FooterHeight()
     {
         return ImGui::GetFrameHeightWithSpacing() + 4.0f;
     }
 
-    void OnKey(GW::HookStatus* status, const GW::UI::UIMessage message, void* wparam, void*)
+    void HandleGuildKey(GW::HookStatus* status, const uint32_t key, const bool is_down)
     {
-        if (!wparam) {
-            return;
-        }
-        const auto packet = static_cast<GW::UI::UIPacket::kKeyAction*>(wparam);
-        if (packet->gw_key != GW::UI::ControlAction_OpenGuild) {
-            return;
-        }
-        if (allow_native_guild_window) {
-            if (message == GW::UI::UIMessage::kKeyUp) {
-                allow_native_guild_window = false;
-            }
+        if (key != GW::UI::ControlAction_OpenGuild || GetTickCount64() < allow_native_until) {
             return;
         }
         status->blocked = true;
-        if (message == GW::UI::UIMessage::kKeyDown) {
+        if (is_down) {
             const auto visible = static_cast<ToolboxUIPlugin*>(ToolboxPluginInstance())->GetVisiblePtr();
             *visible = !*visible;
         }
     }
 
+    void OnKeyDown(GW::HookStatus* status, const uint32_t key)
+    {
+        HandleGuildKey(status, key, true);
+    }
+
+    void OnKeyUp(GW::HookStatus* status, const uint32_t key)
+    {
+        HandleGuildKey(status, key, false);
+    }
+
     void OpenNativeGuildWindow()
     {
-        allow_native_guild_window = true;
+        allow_native_until = GetTickCount64() + 800;
         GW::GameThread::Enqueue([] { GW::UI::Keypress(GW::UI::ControlAction_OpenGuild); });
     }
 
@@ -475,34 +475,60 @@ namespace {
         ImGui::EndChild();
     }
 
-    void DrawAllianceTab(const GW::Guild& guild, const GW::GuildContext& context)
+    void DrawAllianceTab(const GW::Guild& own_guild, const GW::GuildContext& context)
     {
         ImGui::BeginChild("alliance_list", ImVec2(0, -FooterHeight()), false);
-        ImGui::TextColored(online_color, "Kurzick: %u St\xC3\xA4" "dte", context.kurzick_town_count);
-        ImGui::SameLine();
-        ImGui::TextColored(ImVec4(0.55f, 0.70f, 0.90f, 1.0f), "Luxon: %u St\xC3\xA4" "dte", context.luxon_town_count);
+        if (ImGui::SmallButton("Rohdaten kopieren##alliance")) {
+            std::string dump;
+            char line[512];
+            for (uint32_t i = 0; i < context.guilds.size(); ++i) {
+                const auto entry = context.guilds[i];
+                if (!entry) {
+                    continue;
+                }
+                std::snprintf(line, sizeof(line), "guild|%s|%s|index=%u|rank=%u|rating=%u|faction=%u|fp=%u|features=%u\n",
+                    PluginUtils::WStringToString(entry->name).c_str(), PluginUtils::WStringToString(entry->tag).c_str(),
+                    entry->index, entry->rank, entry->rating, entry->faction, entry->faction_point, entry->features);
+                dump += line;
+            }
+            for (uint32_t i = 0; i < context.factions_outpost_guilds.size(); ++i) {
+                const auto& town = context.factions_outpost_guilds[i];
+                std::snprintf(line, sizeof(line), "town|%s|%s|rank=%u|allegiance=%u|faction=%u|map=%u\n",
+                    PluginUtils::WStringToString(town.name).c_str(), PluginUtils::WStringToString(town.tag).c_str(),
+                    town.rank, town.allegiance, town.faction, static_cast<uint32_t>(town.map_id));
+                dump += line;
+            }
+            std::snprintf(line, sizeof(line), "counts|kurzick=%u|luxon=%u|own_index=%u\n", context.kurzick_town_count, context.luxon_town_count, own_guild.index);
+            dump += line;
+            ImGui::SetClipboardText(dump.c_str());
+        }
         ImGui::Separator();
-        const auto& towns = context.factions_outpost_guilds;
-        if (!towns.valid() || towns.size() == 0) {
+        if (!context.guilds.valid() || context.guilds.size() == 0) {
             ImGui::TextDisabled("Keine B\xC3\xBCndnisdaten vorhanden.");
         }
-        else if (ImGui::BeginTable("alliance_table", 3, ImGuiTableFlags_RowBg)) {
+        else if (ImGui::BeginTable("alliance_table", 4, ImGuiTableFlags_RowBg)) {
             ImGui::TableSetupColumn("Gilde");
             ImGui::TableSetupColumn("Fraktion");
-            ImGui::TableSetupColumn("Au\xC3\x9F" "enposten");
+            ImGui::TableSetupColumn("Wertung");
+            ImGui::TableSetupColumn("B\xC3\xBCndnispunkte");
             ImGui::TableHeadersRow();
-            const auto own_name = PluginUtils::WStringToString(guild.name);
-            for (uint32_t i = 0; i < towns.size(); ++i) {
-                const auto& town = towns[i];
-                const auto name = PluginUtils::WStringToString(town.name);
-                const auto tag = PluginUtils::WStringToString(town.tag);
+            const auto own_name = PluginUtils::WStringToString(own_guild.name);
+            for (uint32_t i = 0; i < context.guilds.size(); ++i) {
+                const auto entry = context.guilds[i];
+                if (!entry) {
+                    continue;
+                }
+                const auto name = PluginUtils::WStringToString(entry->name);
+                const auto tag = PluginUtils::WStringToString(entry->tag);
                 ImGui::TableNextRow();
                 ImGui::TableNextColumn();
                 ImGui::TextColored(name == own_name ? online_color : ImVec4(0.92f, 0.93f, 0.94f, 1.0f), "%s [%s]", name.c_str(), tag.c_str());
                 ImGui::TableNextColumn();
-                ImGui::TextUnformatted(town.faction == 0 ? "Kurzick" : "Luxon");
+                ImGui::TextUnformatted(entry->faction == 0 ? "Kurzick" : "Luxon");
                 ImGui::TableNextColumn();
-                ImGui::Text("#%u", static_cast<uint32_t>(town.map_id));
+                ImGui::Text("%u", entry->rating);
+                ImGui::TableNextColumn();
+                ImGui::TextUnformatted(FormatPoints(entry->faction_point).c_str());
             }
             ImGui::EndTable();
         }
@@ -556,14 +582,14 @@ GuildWindow::GuildWindow()
 void GuildWindow::Initialize(ImGuiContext* ctx, const ImGuiAllocFns allocator_fns, const HMODULE toolbox_dll)
 {
     ToolboxUIPlugin::Initialize(ctx, allocator_fns, toolbox_dll);
-    GW::UI::RegisterUIMessageCallback(&key_hook_entry, GW::UI::UIMessage::kKeyDown, OnKey);
-    GW::UI::RegisterUIMessageCallback(&key_hook_entry, GW::UI::UIMessage::kKeyUp, OnKey);
+    GW::UI::RegisterKeydownCallback(&key_hook_entry, OnKeyDown);
+    GW::UI::RegisterKeyupCallback(&key_hook_entry, OnKeyUp);
 }
 
 void GuildWindow::SignalTerminate()
 {
-    GW::UI::RemoveUIMessageCallback(&key_hook_entry, GW::UI::UIMessage::kKeyDown);
-    GW::UI::RemoveUIMessageCallback(&key_hook_entry, GW::UI::UIMessage::kKeyUp);
+    GW::UI::RemoveKeydownCallback(&key_hook_entry);
+    GW::UI::RemoveKeyupCallback(&key_hook_entry);
     ToolboxUIPlugin::SignalTerminate();
 }
 
