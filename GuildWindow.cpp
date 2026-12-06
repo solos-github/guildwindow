@@ -1,7 +1,9 @@
 #include "GuildWindow.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -23,7 +25,23 @@ namespace {
         std::string name;
         std::wstring wide_name;
         bool online = false;
+        uint32_t member_type = 0;
+        uint32_t status = 0;
+        uint32_t minutes = 0;
+        uint32_t join_date = 0;
     };
+
+    constexpr size_t offset_minutes = 0x104;
+    constexpr size_t offset_join_date = 0x108;
+    constexpr size_t offset_status = 0x10C;
+    constexpr size_t offset_member_type = 0x110;
+
+    uint32_t ReadField(const GW::GuildPlayer* player, const size_t offset)
+    {
+        uint32_t value = 0;
+        std::memcpy(&value, reinterpret_cast<const uint8_t*>(player) + offset, sizeof(value));
+        return value;
+    }
 
     bool only_online = false;
     bool show_raw_values = false;
@@ -129,7 +147,11 @@ namespace {
             row.player = player;
             row.wide_name = name;
             row.name = PluginUtils::WStringToString(row.wide_name);
-            row.online = player->status != 0;
+            row.minutes = ReadField(player, offset_minutes);
+            row.join_date = ReadField(player, offset_join_date);
+            row.status = ReadField(player, offset_status);
+            row.member_type = ReadField(player, offset_member_type);
+            row.online = row.status != 0;
             rows.push_back(std::move(row));
         }
         return rows;
@@ -183,7 +205,7 @@ namespace {
         ImGui::TextColored(row.online ? online_color : offline_color, row.online ? "Online" : "Offline");
         if (show_raw_values) {
             ImGui::SameLine();
-            ImGui::TextDisabled("t=%u s=%u o=%u", row.player->member_type, row.player->status, row.player->offline);
+            ImGui::TextDisabled("t=%u s=%u o=%u", row.member_type, row.status, row.minutes);
         }
         ImGui::SameLine(start_x + width - 150.0f);
         if (ImGui::SmallButton("Fl\xC3\xBCstern")) {
@@ -211,11 +233,9 @@ namespace {
         if (ImGui::SmallButton("Rohdaten kopieren")) {
             std::string dump;
             for (const auto& row : all_rows) {
-                const auto& entry = *row.player;
                 char line[512];
-                std::snprintf(line, sizeof(line), "%s|type=%u|status=%u|offline=%u|invite_time=%u|inviter=%s|promoter=%s|current_empty=%d\n",
-                    row.name.c_str(), entry.member_type, entry.status, entry.offline, entry.invite_time,
-                    PluginUtils::WStringToString(entry.inviter_name).c_str(), PluginUtils::WStringToString(entry.promoter_name).c_str(), entry.current_name[0] ? 0 : 1);
+                std::snprintf(line, sizeof(line), "%s|type=%u|status=%u|minutes=%u|join=%u\n",
+                    row.name.c_str(), row.member_type, row.status, row.minutes, row.join_date);
                 dump += line;
             }
             ImGui::SetClipboardText(dump.c_str());
@@ -240,7 +260,7 @@ namespace {
         else if (sort_mode == static_cast<int>(SortMode::ByRank)) {
             std::vector<uint32_t> types;
             for (const auto row : rows) {
-                types.push_back(row->player->member_type);
+                types.push_back(row->member_type);
             }
             std::ranges::sort(types);
             types.erase(std::ranges::unique(types).begin(), types.end());
@@ -249,7 +269,7 @@ namespace {
                 size_t total = 0;
                 size_t online = 0;
                 for (const auto& row : all_rows) {
-                    if (row.player->member_type == type) {
+                    if (row.member_type == type) {
                         ++total;
                         online += row.online ? 1 : 0;
                     }
@@ -261,7 +281,7 @@ namespace {
                 }
                 std::vector<const MemberRow*> group;
                 for (const auto row : rows) {
-                    if (row->player->member_type == type) {
+                    if (row->member_type == type) {
                         group.push_back(row);
                     }
                 }
