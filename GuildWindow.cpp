@@ -400,8 +400,10 @@ namespace {
         if (ImGui::Button("Zur Gildenhalle")) {
             GW::GameThread::Enqueue([] { GW::GuildMgr::TravelGH(); });
         }
-        ImGui::SameLine();
-        if (ImGui::SmallButton("Rohdaten kopieren")) {
+        if (show_raw_values) {
+            ImGui::SameLine();
+        }
+        if (show_raw_values && ImGui::SmallButton("Rohdaten kopieren")) {
             std::string dump;
             for (const auto& row : all_rows) {
                 char line[512];
@@ -484,7 +486,7 @@ namespace {
     void DrawAllianceTab(const GW::Guild& own_guild, const GW::GuildContext& context)
     {
         ImGui::BeginChild("alliance_list", ImVec2(0, -FooterHeight()), false);
-        if (ImGui::SmallButton("Rohdaten kopieren##alliance")) {
+        if (show_raw_values && ImGui::SmallButton("Rohdaten kopieren##alliance")) {
             std::string dump;
             char line[512];
             for (uint32_t i = 0; i < context.guilds.size(); ++i) {
