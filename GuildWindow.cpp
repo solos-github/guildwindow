@@ -641,7 +641,6 @@ namespace {
 
 
     bool auto_load_cape = true;
-    int cape_rotation = 0;
     std::map<std::string, IDirect3DTexture9*> cape_textures;
     std::set<std::string> cape_missing;
     std::set<std::string> cape_disk_checked;
@@ -844,9 +843,9 @@ namespace {
         cape_disk_checked.insert(key);
     }
 
-    void DrawCapeTexture(IDirect3DTexture9* texture, const bool rotated_layout)
+    void DrawCapeTexture(IDirect3DTexture9* texture)
     {
-        const auto size = rotated_layout ? ImVec2(58.0f, 116.0f) : ImVec2(116.0f, 58.0f);
+        const auto size = ImVec2(50.0f, 100.0f);
         const auto origin = ImGui::GetCursorScreenPos();
         const ImVec2 corners[4] = {
             ImVec2(origin.x, origin.y),
@@ -856,8 +855,7 @@ namespace {
         };
         const ImVec2 uvs[4] = {ImVec2(0.0f, 0.0f), ImVec2(1.0f, 0.0f), ImVec2(1.0f, 1.0f), ImVec2(0.0f, 1.0f)};
         const auto id = (ImTextureID)(uintptr_t)texture;
-        const auto shift = static_cast<size_t>(cape_rotation & 3);
-        ImGui::GetWindowDrawList()->AddImageQuad(id, corners[0], corners[1], corners[2], corners[3], uvs[shift % 4], uvs[(1 + shift) % 4], uvs[(2 + shift) % 4], uvs[(3 + shift) % 4]);
+        ImGui::GetWindowDrawList()->AddImageQuad(id, corners[0], corners[1], corners[2], corners[3], uvs[1], uvs[2], uvs[3], uvs[0]);
         ImGui::Dummy(size);
     }
 
@@ -1342,7 +1340,6 @@ void GuildWindow::LoadSettings(const wchar_t* folder)
     LoadSetting("show_raw_values", show_raw_values);
     LoadSetting("sort_mode", sort_mode);
     LoadSetting("auto_load_cape", auto_load_cape);
-    LoadSetting("cape_rotation", cape_rotation);
 }
 
 void GuildWindow::SaveSettings(const wchar_t* folder)
@@ -1351,7 +1348,6 @@ void GuildWindow::SaveSettings(const wchar_t* folder)
     SaveSetting("show_raw_values", show_raw_values);
     SaveSetting("sort_mode", sort_mode);
     SaveSetting("auto_load_cape", auto_load_cape);
-    SaveSetting("cape_rotation", cape_rotation);
     ToolboxUIPlugin::SaveSettings(folder);
 }
 
@@ -1360,8 +1356,6 @@ void GuildWindow::DrawSettings()
     ToolboxUIPlugin::DrawSettings();
     ImGui::Checkbox("Rohwerte (Typ/Status/Offline) anzeigen", &show_raw_values);
     ImGui::Checkbox("Wappen automatisch aus dem Spiel laden", &auto_load_cape);
-    ImGui::SetNextItemWidth(120.0f);
-    ImGui::Combo("Wappen-Drehung", &cape_rotation, "0\xC2\xB0\0" "90\xC2\xB0\0" "180\xC2\xB0\0" "270\xC2\xB0\0");
 }
 
 void GuildWindow::Draw(IDirect3DDevice9* device)
@@ -1408,7 +1402,7 @@ void GuildWindow::Draw(IDirect3DDevice9* device)
     const auto tag = PluginUtils::WStringToString(guild->tag);
     const auto title = name + " [" + tag + "]";
     if (const auto cape_texture = GetCapeTexture(device, *guild)) {
-        DrawCapeTexture(cape_texture, (cape_rotation & 1) != 0);
+        DrawCapeTexture(cape_texture);
     }
     else {
         DrawCape(guild->cape, ImVec2(46.0f, 58.0f));
