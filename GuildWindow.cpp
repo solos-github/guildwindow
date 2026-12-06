@@ -1091,30 +1091,37 @@ namespace {
 
     void DrawMembersTab(const std::vector<MemberRow>& all_rows)
     {
-        ImGui::SetNextItemWidth(180.0f);
-        ImGui::InputTextWithHint("##search", "Mitglied suchen ...", search_buffer, sizeof(search_buffer));
-        ImGui::SameLine();
-        ImGui::Checkbox("Nur online", &only_online);
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(120.0f);
-        ImGui::Combo("##sort", &sort_mode, "Nach Rang\0Name A-Z\0Online zuerst\0");
-
+        const auto right_edge = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x;
         if (ImGui::Button("Zur Gildenhalle")) {
             GW::GameThread::Enqueue([] { GW::GuildMgr::TravelGH(); });
         }
         if (show_raw_values) {
             ImGui::SameLine();
-        }
-        if (show_raw_values && ImGui::SmallButton("Rohdaten kopieren")) {
-            std::string dump;
-            for (const auto& row : all_rows) {
-                char line[512];
-                std::snprintf(line, sizeof(line), "%s|type=%u|status=%u|minutes=%u|join=%u|u100=%u\n",
-                    row.name.c_str(), row.member_type, row.status, row.minutes, row.join_date, row.unknown_100);
-                dump += line;
+            if (ImGui::SmallButton("Rohdaten kopieren")) {
+                std::string dump;
+                for (const auto& row : all_rows) {
+                    char line[512];
+                    std::snprintf(line, sizeof(line), "%s|type=%u|status=%u|minutes=%u|join=%u|u100=%u\n",
+                        row.name.c_str(), row.member_type, row.status, row.minutes, row.join_date, row.unknown_100);
+                    dump += line;
+                }
+                ImGui::SetClipboardText(dump.c_str());
             }
-            ImGui::SetClipboardText(dump.c_str());
         }
+        const auto& style = ImGui::GetStyle();
+        const auto search_width = 160.0f;
+        const auto sort_width = 120.0f;
+        const auto checkbox_width = ImGui::GetFrameHeight() + style.ItemInnerSpacing.x + ImGui::CalcTextSize("Nur online").x;
+        const auto block_width = search_width + checkbox_width + sort_width + style.ItemSpacing.x * 2.0f;
+        ImGui::SameLine();
+        ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(), right_edge - block_width));
+        ImGui::SetNextItemWidth(search_width);
+        ImGui::InputTextWithHint("##search", "Mitglied suchen ...", search_buffer, sizeof(search_buffer));
+        ImGui::SameLine();
+        ImGui::Checkbox("Nur online", &only_online);
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(sort_width);
+        ImGui::Combo("##sort", &sort_mode, "Nach Rang\0Name A-Z\0Online zuerst\0");
 
         const auto needle = ToLowerUtf8(search_buffer);
         std::vector<const MemberRow*> rows;
