@@ -723,7 +723,7 @@ namespace {
         for (uint32_t y = 0; y < height; ++y) {
             std::memcpy(static_cast<uint8_t*>(locked.pBits) + static_cast<size_t>(y) * locked.Pitch, pixels.data() + static_cast<size_t>(y) * width, static_cast<size_t>(width) * sizeof(uint32_t));
         }
-        texture->UnlockRect();
+        texture->UnlockRect(0);
         return texture;
     }
 
@@ -745,7 +745,7 @@ namespace {
                 }
             }
         }
-        texture->UnlockRect();
+        texture->UnlockRect(0);
         return true;
     }
 
