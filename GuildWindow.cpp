@@ -143,6 +143,42 @@ namespace {
         return days == 1 ? "1 Tag" : std::to_string(days) + " Tage";
     }
 
+    GW::HookEntry key_hook_entry;
+    bool allow_native_guild_window = false;
+
+    float FooterHeight()
+    {
+        return ImGui::GetFrameHeightWithSpacing() + 4.0f;
+    }
+
+    void OnKey(GW::HookStatus* status, const GW::UI::UIMessage message, void* wparam, void*)
+    {
+        if (!wparam) {
+            return;
+        }
+        const auto packet = static_cast<GW::UI::UIPacket::kKeyAction*>(wparam);
+        if (packet->gw_key != GW::UI::ControlAction_OpenGuild) {
+            return;
+        }
+        if (allow_native_guild_window) {
+            if (message == GW::UI::UIMessage::kKeyUp) {
+                allow_native_guild_window = false;
+            }
+            return;
+        }
+        status->blocked = true;
+        if (message == GW::UI::UIMessage::kKeyDown) {
+            const auto visible = static_cast<ToolboxUIPlugin*>(ToolboxPluginInstance())->GetVisiblePtr();
+            *visible = !*visible;
+        }
+    }
+
+    void OpenNativeGuildWindow()
+    {
+        allow_native_guild_window = true;
+        GW::GameThread::Enqueue([] { GW::UI::Keypress(GW::UI::ControlAction_OpenGuild); });
+    }
+
     ImU32 CapeColor(const uint32_t value)
     {
         const auto hue = static_cast<float>((value >> 4) & 0xF);
@@ -323,7 +359,7 @@ namespace {
 
     void DrawInvitedTab(const std::vector<MemberRow>& invited)
     {
-        ImGui::BeginChild("invited_list", ImVec2(0, 0), false);
+        ImGui::BeginChild("invited_list", ImVec2(0, -(FooterHeight() + ImGui::GetTextLineHeightWithSpacing())), false);
         if (invited.empty()) {
             ImGui::TextDisabled("Keine offenen Einladungen.");
         }
@@ -382,7 +418,7 @@ namespace {
             rows.push_back(&row);
         }
 
-        ImGui::BeginChild("member_list", ImVec2(0, 0), false);
+        ImGui::BeginChild("member_list", ImVec2(0, -FooterHeight()), false);
         if (rows.empty()) {
             ImGui::TextDisabled("Kein Mitglied gefunden.");
         }
@@ -439,8 +475,43 @@ namespace {
         ImGui::EndChild();
     }
 
+    void DrawAllianceTab(const GW::Guild& guild, const GW::GuildContext& context)
+    {
+        ImGui::BeginChild("alliance_list", ImVec2(0, -FooterHeight()), false);
+        ImGui::TextColored(online_color, "Kurzick: %u St\xC3\xA4" "dte", context.kurzick_town_count);
+        ImGui::SameLine();
+        ImGui::TextColored(ImVec4(0.55f, 0.70f, 0.90f, 1.0f), "Luxon: %u St\xC3\xA4" "dte", context.luxon_town_count);
+        ImGui::Separator();
+        const auto& towns = context.factions_outpost_guilds;
+        if (!towns.valid() || towns.size() == 0) {
+            ImGui::TextDisabled("Keine B\xC3\xBCndnisdaten vorhanden.");
+        }
+        else if (ImGui::BeginTable("alliance_table", 3, ImGuiTableFlags_RowBg)) {
+            ImGui::TableSetupColumn("Gilde");
+            ImGui::TableSetupColumn("Fraktion");
+            ImGui::TableSetupColumn("Au\xC3\x9F" "enposten");
+            ImGui::TableHeadersRow();
+            const auto own_name = PluginUtils::WStringToString(guild.name);
+            for (uint32_t i = 0; i < towns.size(); ++i) {
+                const auto& town = towns[i];
+                const auto name = PluginUtils::WStringToString(town.name);
+                const auto tag = PluginUtils::WStringToString(town.tag);
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn();
+                ImGui::TextColored(name == own_name ? online_color : ImVec4(0.92f, 0.93f, 0.94f, 1.0f), "%s [%s]", name.c_str(), tag.c_str());
+                ImGui::TableNextColumn();
+                ImGui::TextUnformatted(town.faction == 0 ? "Kurzick" : "Luxon");
+                ImGui::TableNextColumn();
+                ImGui::Text("#%u", static_cast<uint32_t>(town.map_id));
+            }
+            ImGui::EndTable();
+        }
+        ImGui::EndChild();
+    }
+
     void DrawInfoTab(const GW::Guild& guild, const GW::GuildContext& context)
     {
+        ImGui::BeginChild("info_panel", ImVec2(0, -FooterHeight()), false);
         const auto name = PluginUtils::WStringToString(guild.name);
         const auto tag = PluginUtils::WStringToString(guild.tag);
         ImGui::Text("%s [%s]", name.c_str(), tag.c_str());
@@ -465,6 +536,7 @@ namespace {
         if (ImGui::Button("Zur Gildenhalle")) {
             GW::GameThread::Enqueue([] { GW::GuildMgr::TravelGH(); });
         }
+        ImGui::EndChild();
     }
 }
 
@@ -476,6 +548,7 @@ DLLAPI ToolboxPlugin* ToolboxPluginInstance()
 
 GuildWindow::GuildWindow()
 {
+    show_title = false;
     can_close = true;
     can_show_in_main_window = true;
 }
@@ -483,10 +556,14 @@ GuildWindow::GuildWindow()
 void GuildWindow::Initialize(ImGuiContext* ctx, const ImGuiAllocFns allocator_fns, const HMODULE toolbox_dll)
 {
     ToolboxUIPlugin::Initialize(ctx, allocator_fns, toolbox_dll);
+    GW::UI::RegisterUIMessageCallback(&key_hook_entry, GW::UI::UIMessage::kKeyDown, OnKey);
+    GW::UI::RegisterUIMessageCallback(&key_hook_entry, GW::UI::UIMessage::kKeyUp, OnKey);
 }
 
 void GuildWindow::SignalTerminate()
 {
+    GW::UI::RemoveUIMessageCallback(&key_hook_entry, GW::UI::UIMessage::kKeyDown);
+    GW::UI::RemoveUIMessageCallback(&key_hook_entry, GW::UI::UIMessage::kKeyUp);
     ToolboxUIPlugin::SignalTerminate();
 }
 
@@ -589,11 +666,23 @@ void GuildWindow::Draw(IDirect3DDevice9*)
             DrawInvitedTab(invited_rows);
             ImGui::EndTabItem();
         }
+        if (ImGui::BeginTabItem("B\xC3\xBCndnis")) {
+            DrawAllianceTab(*guild, *context);
+            ImGui::EndTabItem();
+        }
         if (ImGui::BeginTabItem("Gilde")) {
             DrawInfoTab(*guild, *context);
             ImGui::EndTabItem();
         }
         ImGui::EndTabBar();
+    }
+
+    const auto native_label = "Originalfenster \xC3\xB6" "ffnen";
+    const auto button_width = ImGui::CalcTextSize(native_label).x + ImGui::GetStyle().FramePadding.x * 2.0f;
+    ImGui::SetCursorPosX(ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - button_width);
+    if (ImGui::Button(native_label)) {
+        *GetVisiblePtr() = false;
+        OpenNativeGuildWindow();
     }
     ImGui::End();
 }
