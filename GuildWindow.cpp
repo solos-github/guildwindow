@@ -27,6 +27,9 @@ namespace {
         std::wstring wide_name;
         bool online = false;
         bool invited = false;
+        std::string invited_name;
+        std::string inviter;
+        uint32_t unknown_100 = 0;
         uint32_t member_type = 0;
         uint32_t status = 0;
         uint32_t minutes = 0;
@@ -127,6 +130,68 @@ namespace {
         ImGui::TextDisabled("%s", label);
     }
 
+    ImU32 CapeColor(const uint32_t value)
+    {
+        const auto hue = static_cast<float>((value >> 4) & 0xF);
+        const auto brightness = static_cast<float>(value & 0xF);
+        float r = 0.0f;
+        float g = 0.0f;
+        float b = 0.0f;
+        const auto level = 0.2f + brightness / 15.0f * 0.8f;
+        if (hue < 1.0f) {
+            r = g = b = level;
+        }
+        else {
+            ImGui::ColorConvertHSVtoRGB((hue - 1.0f) / 15.0f, 0.65f, level, r, g, b);
+        }
+        return ImGui::ColorConvertFloat4ToU32(ImVec4(r, g, b, 1.0f));
+    }
+
+    void DrawCape(const GW::CapeDesign& cape, const ImVec2 size)
+    {
+        const auto origin = ImGui::GetCursorScreenPos();
+        const auto draw_list = ImGui::GetWindowDrawList();
+        const ImVec2 points[5] = {
+            ImVec2(origin.x, origin.y),
+            ImVec2(origin.x + size.x, origin.y),
+            ImVec2(origin.x + size.x, origin.y + size.y * 0.78f),
+            ImVec2(origin.x + size.x * 0.5f, origin.y + size.y),
+            ImVec2(origin.x, origin.y + size.y * 0.78f),
+        };
+        draw_list->AddConvexPolyFilled(points, 5, CapeColor(cape.cape_bg_color));
+        draw_list->AddRectFilled(ImVec2(origin.x, origin.y + size.y * 0.12f), ImVec2(origin.x + size.x, origin.y + size.y * 0.26f), CapeColor(cape.cape_detail_color));
+        draw_list->AddCircleFilled(ImVec2(origin.x + size.x * 0.5f, origin.y + size.y * 0.5f), size.x * 0.24f, CapeColor(cape.cape_emblem_color));
+        draw_list->AddPolyline(points, 5, ImGui::ColorConvertFloat4ToU32(ImVec4(1.0f, 1.0f, 1.0f, 0.25f)), ImDrawFlags_Closed, 1.0f);
+        ImGui::Dummy(size);
+    }
+
+    void DrawMemberTooltip(const MemberRow& row)
+    {
+        if (!ImGui::IsItemHovered()) {
+            return;
+        }
+        ImGui::BeginTooltip();
+        ImGui::TextUnformatted(row.name.c_str());
+        ImGui::Separator();
+        if (!row.invited_name.empty() && row.invited_name != row.name) {
+            ImGui::TextDisabled("Urspr\xC3\xBCnglicher Einladename");
+            ImGui::SameLine();
+            ImGui::TextUnformatted(row.invited_name.c_str());
+        }
+        if (!row.inviter.empty()) {
+            ImGui::TextDisabled(row.invited ? "Eingeladen von" : "Aufgenommen von");
+            ImGui::SameLine();
+            ImGui::TextUnformatted(row.inviter.c_str());
+        }
+        ImGui::TextDisabled("Status");
+        ImGui::SameLine();
+        ImGui::TextColored(row.online ? online_color : offline_color, row.invited ? "Eingeladen" : (row.online ? "Online" : "Offline"));
+        if (show_raw_values) {
+            ImGui::TextDisabled("u100=%u min=%u join=%u", row.unknown_100, row.minutes, row.join_date);
+        }
+        ImGui::EndTooltip();
+    }
+
     std::string ToLowerUtf8(const std::string& text)
     {
         return PluginUtils::ToLower(text);
@@ -149,6 +214,9 @@ namespace {
             row.player = player;
             row.wide_name = name;
             row.name = PluginUtils::WStringToString(row.wide_name);
+            row.invited_name = PluginUtils::WStringToString(player->invited_name);
+            row.inviter = PluginUtils::WStringToString(player->inviter_name);
+            row.unknown_100 = ReadField(player, 0x100);
             row.minutes = ReadField(player, offset_minutes);
             row.join_date = ReadField(player, offset_join_date);
             row.status = ReadField(player, offset_status);
@@ -190,6 +258,7 @@ namespace {
         if (clicked && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
             WhisperTo(row.wide_name);
         }
+        DrawMemberTooltip(row);
         if (ImGui::BeginPopupContextItem("member_context")) {
             ImGui::TextDisabled("%s", row.name.c_str());
             ImGui::Separator();
@@ -248,6 +317,7 @@ namespace {
             ImGui::GetWindowDrawList()->AddCircleFilled(ImVec2(dot_pos.x + 6.0f, dot_pos.y + ImGui::GetTextLineHeight() * 0.5f), 4.0f, ImGui::ColorConvertFloat4ToU32(offline_color));
             ImGui::SetCursorPosX(start_x + 18.0f);
             ImGui::TextColored(offline_color, "%s", row.name.c_str());
+            DrawMemberTooltip(row);
             ImGui::SameLine(start_x + width - 240.0f);
             ImGui::TextDisabled("eingeladen");
             ImGui::SameLine(start_x + width - 150.0f);
@@ -274,8 +344,8 @@ namespace {
             std::string dump;
             for (const auto& row : all_rows) {
                 char line[512];
-                std::snprintf(line, sizeof(line), "%s|type=%u|status=%u|minutes=%u|join=%u\n",
-                    row.name.c_str(), row.member_type, row.status, row.minutes, row.join_date);
+                std::snprintf(line, sizeof(line), "%s|type=%u|status=%u|minutes=%u|join=%u|u100=%u\n",
+                    row.name.c_str(), row.member_type, row.status, row.minutes, row.join_date, row.unknown_100);
                 dump += line;
             }
             ImGui::SetClipboardText(dump.c_str());
@@ -457,12 +527,16 @@ void GuildWindow::Draw(IDirect3DDevice9*)
     const auto name = PluginUtils::WStringToString(guild->name);
     const auto tag = PluginUtils::WStringToString(guild->tag);
     const auto title = name + " [" + tag + "]";
+    DrawCape(guild->cape, ImVec2(46.0f, 58.0f));
+    ImGui::SameLine();
+    ImGui::BeginGroup();
     ScaledText(title.c_str(), ImVec4(0.92f, 0.93f, 0.94f, 1.0f), 1.5f);
     Chip(guild->faction == 0 ? "Kurzick" : "Luxon", guild->faction == 0 ? online_color : ImVec4(0.55f, 0.70f, 0.90f, 1.0f));
     ImGui::SameLine();
     char rank_text[64];
     std::snprintf(rank_text, sizeof(rank_text), "Rang %u \xC2\xB7 Wertung %s", guild->rank, FormatPoints(guild->rating).c_str());
     Chip(rank_text, chip_neutral_color);
+    ImGui::EndGroup();
     ImGui::Separator();
 
     if (ImGui::BeginTable("guild_stats", 4)) {
