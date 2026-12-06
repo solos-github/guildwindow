@@ -8,7 +8,10 @@
 #include <filesystem>
 #include <functional>
 #include <mutex>
+#include <map>
+#include <set>
 #include <thread>
+#include <unordered_map>
 #include <string>
 #include <vector>
 
@@ -135,18 +138,48 @@ namespace {
     int texture_hit_limit = 2500;
     std::filesystem::path settings_directory;
 
+    struct CapeSeen {
+        uint64_t first_frame;
+        uint64_t last_frame;
+        uint32_t frames_seen;
+        uint64_t last_counted;
+    };
+
+    uint64_t frame_counter = 1;
+    std::unordered_map<const void*, CapeSeen> cape_seen;
+
+    void TrackCapeTexture(const void* texture)
+    {
+        const auto found = cape_seen.find(texture);
+        if (found == cape_seen.end() || frame_counter - found->second.last_frame > 60) {
+            cape_seen[texture] = {frame_counter, frame_counter, 1, frame_counter};
+            return;
+        }
+        auto& entry = found->second;
+        if (entry.last_counted != frame_counter) {
+            ++entry.frames_seen;
+            entry.last_counted = frame_counter;
+        }
+        entry.last_frame = frame_counter;
+    }
+
     HRESULT __stdcall HookedSetTexture(IDirect3DDevice9* device, const DWORD stage, IDirect3DBaseTexture9* texture)
     {
         if (texture && stage == 0 && texture->GetType() == D3DRTYPE_TEXTURE) {
             D3DSURFACE_DESC desc{};
-            if (SUCCEEDED(static_cast<IDirect3DTexture9*>(texture)->GetLevelDesc(0, &desc)) && desc.Width >= 64 && desc.Height >= 64) {
-                const auto found = std::ranges::find_if(logged_textures, [texture](const TextureInfo& info) { return info.pointer == texture; });
-                if (found != logged_textures.end()) {
-                    ++found->hits;
+            if (SUCCEEDED(static_cast<IDirect3DTexture9*>(texture)->GetLevelDesc(0, &desc))) {
+                if (desc.Width == 256 && desc.Height == 128 && desc.Format == D3DFMT_DXT5 && desc.Pool == D3DPOOL_MANAGED) {
+                    TrackCapeTexture(texture);
                 }
-                else if (logged_textures.size() < 4000) {
-                    texture->AddRef();
-                    logged_textures.push_back({texture, desc.Width, desc.Height, static_cast<uint32_t>(desc.Format), desc.Usage, static_cast<uint32_t>(desc.Pool), 1});
+                if (texture_logging && desc.Width >= 64 && desc.Height >= 64) {
+                    const auto found = std::ranges::find_if(logged_textures, [texture](const TextureInfo& info) { return info.pointer == texture; });
+                    if (found != logged_textures.end()) {
+                        ++found->hits;
+                    }
+                    else if (logged_textures.size() < 4000) {
+                        texture->AddRef();
+                        logged_textures.push_back({texture, desc.Width, desc.Height, static_cast<uint32_t>(desc.Format), desc.Usage, static_cast<uint32_t>(desc.Pool), 1});
+                    }
                 }
             }
         }
@@ -606,6 +639,228 @@ namespace {
         GW::GameThread::Enqueue([] { GW::UI::Keypress(GW::UI::ControlAction_OpenGuild); });
     }
 
+
+    bool auto_load_cape = true;
+    int cape_rotation = 0;
+    std::map<std::string, IDirect3DTexture9*> cape_textures;
+    std::set<std::string> cape_missing;
+    std::set<std::string> cape_disk_checked;
+
+    enum class CaptureStage { Idle, Waiting, Closing };
+    CaptureStage capture_stage = CaptureStage::Idle;
+    uint64_t capture_start_frame = 0;
+    uint64_t capture_stage_frame = 0;
+    std::string capture_key;
+
+    std::string GuildKeyString(const GW::GHKey& key)
+    {
+        char text[40];
+        std::snprintf(text, sizeof(text), "%08x%08x%08x%08x", key.k[0], key.k[1], key.k[2], key.k[3]);
+        return text;
+    }
+
+    std::filesystem::path CapeCachePath(const std::string& key)
+    {
+        return settings_directory / "capes" / (key + ".tga");
+    }
+
+    bool WriteTgaFile(const std::filesystem::path& path, const std::vector<uint32_t>& pixels, const uint32_t width, const uint32_t height)
+    {
+        uint8_t header[18] = {};
+        header[2] = 2;
+        header[12] = static_cast<uint8_t>(width & 0xFF);
+        header[13] = static_cast<uint8_t>(width >> 8);
+        header[14] = static_cast<uint8_t>(height & 0xFF);
+        header[15] = static_cast<uint8_t>(height >> 8);
+        header[16] = 32;
+        header[17] = 0x28;
+        FILE* file = nullptr;
+        if (_wfopen_s(&file, path.c_str(), L"wb") != 0 || !file) {
+            return false;
+        }
+        std::fwrite(header, 1, sizeof(header), file);
+        std::fwrite(pixels.data(), sizeof(uint32_t), pixels.size(), file);
+        std::fclose(file);
+        return true;
+    }
+
+    bool ReadTgaFile(const std::filesystem::path& path, std::vector<uint32_t>& pixels, uint32_t& width, uint32_t& height)
+    {
+        FILE* file = nullptr;
+        if (_wfopen_s(&file, path.c_str(), L"rb") != 0 || !file) {
+            return false;
+        }
+        uint8_t header[18] = {};
+        bool ok = std::fread(header, 1, sizeof(header), file) == sizeof(header) && header[2] == 2 && header[16] == 32;
+        if (ok) {
+            width = static_cast<uint32_t>(header[12]) | (static_cast<uint32_t>(header[13]) << 8);
+            height = static_cast<uint32_t>(header[14]) | (static_cast<uint32_t>(header[15]) << 8);
+            ok = width > 0 && height > 0 && width <= 1024 && height <= 1024;
+        }
+        if (ok) {
+            pixels.assign(static_cast<size_t>(width) * height, 0);
+            ok = std::fread(pixels.data(), sizeof(uint32_t), pixels.size(), file) == pixels.size();
+        }
+        std::fclose(file);
+        if (ok && (header[17] & 0x20) == 0) {
+            for (uint32_t y = 0; y < height / 2; ++y) {
+                std::swap_ranges(pixels.begin() + static_cast<ptrdiff_t>(y) * width, pixels.begin() + static_cast<ptrdiff_t>(y + 1) * width, pixels.begin() + static_cast<ptrdiff_t>(height - 1 - y) * width);
+            }
+        }
+        return ok;
+    }
+
+    IDirect3DTexture9* CreateOwnTexture(IDirect3DDevice9* device, const std::vector<uint32_t>& pixels, const uint32_t width, const uint32_t height)
+    {
+        IDirect3DTexture9* texture = nullptr;
+        if (!device || FAILED(device->CreateTexture(width, height, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &texture, nullptr)) || !texture) {
+            return nullptr;
+        }
+        D3DLOCKED_RECT locked{};
+        if (FAILED(texture->LockRect(0, &locked, nullptr, 0))) {
+            texture->Release();
+            return nullptr;
+        }
+        for (uint32_t y = 0; y < height; ++y) {
+            std::memcpy(static_cast<uint8_t*>(locked.pBits) + static_cast<size_t>(y) * locked.Pitch, pixels.data() + static_cast<size_t>(y) * width, static_cast<size_t>(width) * sizeof(uint32_t));
+        }
+        texture->UnlockRect();
+        return texture;
+    }
+
+    bool ReadGameCapePixels(const void* pointer, std::vector<uint32_t>& pixels)
+    {
+        const auto texture = const_cast<IDirect3DTexture9*>(static_cast<const IDirect3DTexture9*>(pointer));
+        D3DLOCKED_RECT locked{};
+        if (FAILED(texture->LockRect(0, &locked, nullptr, D3DLOCK_READONLY))) {
+            return false;
+        }
+        pixels.assign(256 * 128, 0);
+        for (uint32_t block_y = 0; block_y < 32; ++block_y) {
+            for (uint32_t block_x = 0; block_x < 64; ++block_x) {
+                uint32_t decoded[16];
+                const auto block = static_cast<const uint8_t*>(locked.pBits) + static_cast<size_t>(block_y) * locked.Pitch + static_cast<size_t>(block_x) * 16;
+                DecodeDxtBlock(block, D3DFMT_DXT5, decoded);
+                for (uint32_t i = 0; i < 16; ++i) {
+                    pixels[static_cast<size_t>(block_y * 4 + i / 4) * 256 + block_x * 4 + i % 4] = decoded[i];
+                }
+            }
+        }
+        texture->UnlockRect();
+        return true;
+    }
+
+    void ReleaseCapeTextures()
+    {
+        for (auto& entry : cape_textures) {
+            if (entry.second) {
+                entry.second->Release();
+            }
+        }
+        cape_textures.clear();
+    }
+
+    const void* FindCapeCandidate()
+    {
+        const void* best = nullptr;
+        uint32_t best_count = 0;
+        for (const auto& [pointer, entry] : cape_seen) {
+            if (entry.first_frame >= capture_start_frame && entry.last_frame + 3 >= frame_counter && entry.frames_seen >= 10 && entry.frames_seen > best_count) {
+                best = pointer;
+                best_count = entry.frames_seen;
+            }
+        }
+        return best;
+    }
+
+    void BeginCapeCapture(const std::string& key)
+    {
+        std::erase_if(cape_seen, [](const auto& item) { return frame_counter - item.second.last_frame > 600; });
+        capture_stage = CaptureStage::Waiting;
+        capture_start_frame = frame_counter;
+        capture_key = key;
+        OpenNativeGuildWindow();
+    }
+
+    void ProgressCapeCapture(IDirect3DDevice9* device)
+    {
+        if (capture_stage == CaptureStage::Waiting && frame_counter - capture_start_frame >= 40) {
+            std::vector<uint32_t> pixels;
+            if (const auto candidate = FindCapeCandidate(); candidate && ReadGameCapePixels(candidate, pixels)) {
+                if (const auto texture = CreateOwnTexture(device, pixels, 256, 128)) {
+                    cape_textures[capture_key] = texture;
+                    std::error_code error;
+                    std::filesystem::create_directories(CapeCachePath(capture_key).parent_path(), error);
+                    WriteTgaFile(CapeCachePath(capture_key), pixels, 256, 128);
+                }
+            }
+            if (!cape_textures.contains(capture_key)) {
+                cape_missing.insert(capture_key);
+            }
+            OpenNativeGuildWindow();
+            capture_stage = CaptureStage::Closing;
+            capture_stage_frame = frame_counter;
+        }
+        else if (capture_stage == CaptureStage::Closing && frame_counter - capture_stage_frame >= 15) {
+            capture_stage = CaptureStage::Idle;
+        }
+    }
+
+    IDirect3DTexture9* GetCapeTexture(IDirect3DDevice9* device, const GW::Guild& guild)
+    {
+        const auto key = GuildKeyString(guild.key);
+        if (const auto found = cape_textures.find(key); found != cape_textures.end()) {
+            return found->second;
+        }
+        if (cape_disk_checked.insert(key).second && !settings_directory.empty()) {
+            std::vector<uint32_t> pixels;
+            uint32_t width = 0;
+            uint32_t height = 0;
+            if (ReadTgaFile(CapeCachePath(key), pixels, width, height)) {
+                if (const auto texture = CreateOwnTexture(device, pixels, width, height)) {
+                    cape_textures[key] = texture;
+                    return texture;
+                }
+            }
+        }
+        if (auto_load_cape && capture_stage == CaptureStage::Idle && !cape_missing.contains(key) && guild.key) {
+            BeginCapeCapture(key);
+        }
+        return nullptr;
+    }
+
+    void ReloadCape(const GW::Guild& guild)
+    {
+        const auto key = GuildKeyString(guild.key);
+        if (const auto found = cape_textures.find(key); found != cape_textures.end()) {
+            if (found->second) {
+                found->second->Release();
+            }
+            cape_textures.erase(found);
+        }
+        std::error_code error;
+        std::filesystem::remove(CapeCachePath(key), error);
+        cape_missing.erase(key);
+        cape_disk_checked.insert(key);
+    }
+
+    void DrawCapeTexture(IDirect3DTexture9* texture, const bool rotated_layout)
+    {
+        const auto size = rotated_layout ? ImVec2(58.0f, 116.0f) : ImVec2(116.0f, 58.0f);
+        const auto origin = ImGui::GetCursorScreenPos();
+        const ImVec2 corners[4] = {
+            ImVec2(origin.x, origin.y),
+            ImVec2(origin.x + size.x, origin.y),
+            ImVec2(origin.x + size.x, origin.y + size.y),
+            ImVec2(origin.x, origin.y + size.y),
+        };
+        const ImVec2 uvs[4] = {ImVec2(0.0f, 0.0f), ImVec2(1.0f, 0.0f), ImVec2(1.0f, 1.0f), ImVec2(0.0f, 1.0f)};
+        const auto id = (ImTextureID)(uintptr_t)texture;
+        const auto shift = static_cast<size_t>(cape_rotation & 3);
+        ImGui::GetWindowDrawList()->AddImageQuad(id, corners[0], corners[1], corners[2], corners[3], uvs[shift % 4], uvs[(1 + shift) % 4], uvs[(2 + shift) % 4], uvs[(3 + shift) % 4]);
+        ImGui::Dummy(size);
+    }
+
     ImU32 CapeColor(const uint32_t value)
     {
         const auto hue = static_cast<float>((value >> 4) & 0xF);
@@ -1012,12 +1267,6 @@ namespace {
             }
             if (ImGui::Checkbox("Texturen protokollieren", &texture_logging)) {
                 ClearLoggedTextures();
-                if (texture_logging) {
-                    InstallTextureHook(current_device);
-                }
-                else {
-                    RemoveTextureHook();
-                }
             }
             ImGui::SameLine();
             ImGui::Text("%zu", logged_textures.size());
@@ -1081,6 +1330,7 @@ void GuildWindow::SignalTerminate()
     GW::UI::RemoveKeyupCallback(&key_hook_entry);
     RemoveTextureHook();
     ClearLoggedTextures();
+    ReleaseCapeTextures();
     ToolboxUIPlugin::SignalTerminate();
 }
 
@@ -1091,6 +1341,8 @@ void GuildWindow::LoadSettings(const wchar_t* folder)
     LoadSetting("only_online", only_online);
     LoadSetting("show_raw_values", show_raw_values);
     LoadSetting("sort_mode", sort_mode);
+    LoadSetting("auto_load_cape", auto_load_cape);
+    LoadSetting("cape_rotation", cape_rotation);
 }
 
 void GuildWindow::SaveSettings(const wchar_t* folder)
@@ -1098,6 +1350,8 @@ void GuildWindow::SaveSettings(const wchar_t* folder)
     SaveSetting("only_online", only_online);
     SaveSetting("show_raw_values", show_raw_values);
     SaveSetting("sort_mode", sort_mode);
+    SaveSetting("auto_load_cape", auto_load_cape);
+    SaveSetting("cape_rotation", cape_rotation);
     ToolboxUIPlugin::SaveSettings(folder);
 }
 
@@ -1105,11 +1359,17 @@ void GuildWindow::DrawSettings()
 {
     ToolboxUIPlugin::DrawSettings();
     ImGui::Checkbox("Rohwerte (Typ/Status/Offline) anzeigen", &show_raw_values);
+    ImGui::Checkbox("Wappen automatisch aus dem Spiel laden", &auto_load_cape);
+    ImGui::SetNextItemWidth(120.0f);
+    ImGui::Combo("Wappen-Drehung", &cape_rotation, "0\xC2\xB0\0" "90\xC2\xB0\0" "180\xC2\xB0\0" "270\xC2\xB0\0");
 }
 
 void GuildWindow::Draw(IDirect3DDevice9* device)
 {
     current_device = device;
+    ++frame_counter;
+    InstallTextureHook(device);
+    ProgressCapeCapture(device);
     if (!*GetVisiblePtr()) {
         was_visible = false;
         return;
@@ -1147,7 +1407,18 @@ void GuildWindow::Draw(IDirect3DDevice9* device)
     const auto name = PluginUtils::WStringToString(guild->name);
     const auto tag = PluginUtils::WStringToString(guild->tag);
     const auto title = name + " [" + tag + "]";
-    DrawCape(guild->cape, ImVec2(46.0f, 58.0f));
+    if (const auto cape_texture = GetCapeTexture(device, *guild)) {
+        DrawCapeTexture(cape_texture, (cape_rotation & 1) != 0);
+    }
+    else {
+        DrawCape(guild->cape, ImVec2(46.0f, 58.0f));
+    }
+    if (ImGui::BeginPopupContextItem("cape_menu")) {
+        if (ImGui::MenuItem("Wappen neu laden")) {
+            ReloadCape(*guild);
+        }
+        ImGui::EndPopup();
+    }
     ImGui::SameLine();
     ImGui::BeginGroup();
     ScaledText(title.c_str(), ImVec4(0.92f, 0.93f, 0.94f, 1.0f), 1.5f);
