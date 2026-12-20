@@ -318,6 +318,17 @@ namespace {
         ImGui::TextDisabled("%s", label);
     }
 
+    bool LessByPresence(const MemberRow& a, const MemberRow& b)
+    {
+        if (a.online != b.online) {
+            return a.online;
+        }
+        if (!a.online && a.unknown_100 != b.unknown_100) {
+            return a.unknown_100 < b.unknown_100;
+        }
+        return a.name < b.name;
+    }
+
     std::string FormatAgo(const uint32_t minutes)
     {
         if (minutes < 60) {
@@ -887,7 +898,7 @@ namespace {
                     }
                 }
                 std::ranges::sort(group, [](const MemberRow* a, const MemberRow* b) {
-                    return a->online != b->online ? a->online : a->name < b->name;
+                    return LessByPresence(*a, *b);
                 });
                 for (const auto row : group) {
                     DrawMemberRow(*row, id++);
@@ -900,7 +911,7 @@ namespace {
             }
             else {
                 std::ranges::sort(rows, [](const MemberRow* a, const MemberRow* b) {
-                    return a->online != b->online ? a->online : a->name < b->name;
+                    return LessByPresence(*a, *b);
                 });
             }
             int id = 0;
